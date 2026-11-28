@@ -17,16 +17,14 @@
 // menu turns options on and off that set Steam up to play its Ultima V with this engine, or take that away
 // (steamOptions.cjs, steamSetup.cjs); on a Mac with its option on, each start puts the edit back if Steam has undone it.
 const electron = require('electron');
-<<<<<<< HEAD
 const { app, BrowserWindow, dialog, protocol, net, shell, session, ipcMain } = electron;
 const { join, normalize, basename } = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { homedir } = require('node:os');
 const fs = require('node:fs');
 const { writeFileSync, existsSync, readdirSync, readFileSync, mkdirSync, openSync, closeSync, unlinkSync } = fs;
-const { execFile, spawnSync } = require('node:child_process');
+const { execFile, spawn, spawnSync } = require('node:child_process');
 const { missingNames, readCopy, scanForGameFiles } = require('./scan.cjs');
->>>>>>> cb2110f91109beb9be35a1cf1bec694b2a252d52
 const { readState, startsFullScreen, writeState } = require('./windowState.cjs');
 const {
   applyUpdate,
@@ -45,24 +43,28 @@ const { installSteamArt } = require('./steamArt.cjs');
 const { portableData } = require('./portable.cjs');
 const { accountId, findGame, isSteamLaunch, libraryPaths, saveDir, steamRoots } = require('./steam.cjs');
 const { loadAll, removeKey, writable, writeKey } = require('./steamSaves.cjs');
-const { readOptions, switchAndKeep } = require('./steamOptions.cjs');
+const { cloudRuleMessage, readOptions, switchAndKeep } = require('./steamOptions.cjs');
 const { mask, report: steamReport } = require('./steamReport.cjs');
 const { lineState } = require('./launchCheck.cjs');
 const { clashMessage, noteMode } = require('./instanceMode.cjs');
 const steamSetup = require('./steamSetup.cjs');
+const brand = require('./brand.cjs');
 
 // The portable .exe's data beside it, set before anything (the single-instance lock, the page's storage) uses it - and
 // before anything asks for the data folder, which Electron makes as it is asked (portable.cjs).
 const beside = portableData({ env: process.env, appData: app.getPath('appData'), name: app.getName() });
 if (beside) app.setPath('userData', beside);
 
-// Game Mode runs the app under the gamescope compositor, where Chromium's GPU process has hung whole sessions and
-// its seccomp sandbox has killed apps Steam launched. The game is a 2D canvas that needs neither, so under gamescope
-// both are off, and the window is X11 (XWayland), the path gamescope handles best. Desktop Mode is left alone.
+// Game Mode runs the app under the gamescope compositor, where Chromium's GPU process has hung whole sessions. The
+// game is a 2D canvas that needs no GPU, so under gamescope it is off, and the window is X11 (XWayland), the path
+// gamescope handles best. Desktop Mode is left alone. The sandbox is not switched here: Chromium has started its
+// zygote, sandboxed or not, before this code runs, and --no-sandbox given now reached only the page processes it
+// started, which then could not reach /dev/shm inside the zygote's sandbox and crashed one after another (a black
+// window on a Steam Deck). Turned off, it is turned off on the command line, as the AppImage's menu entry and the
+// Steam compatibility tool do (steamSetup.cjs).
 const inGamescope = !!process.env.GAMESCOPE_WAYLAND_DISPLAY || /gamescope/i.test(process.env.XDG_CURRENT_DESKTOP ?? '');
 if (inGamescope) {
   app.disableHardwareAcceleration();
-  app.commandLine.appendSwitch('no-sandbox');
   app.commandLine.appendSwitch('ozone-platform', 'x11');
 }
 
@@ -120,6 +122,19 @@ function registrySteamPath() {
 /** Where Steam may be on this system (steam.cjs), the registry's place first on Windows. */
 const steamRootsHere = () =>
   steamRoots({ platform: process.platform, home: homedir(), env: process.env, registrySteamPath: registrySteamPath() });
+
+/** Every Steam library on this system (Steam's own folders and those their libraryfolders.vdf list), each once. */
+function steamLibraries() {
+  const read = (path) => {
+    try {
+      return readFileSync(path, 'utf8');
+    } catch {
+      return null;
+    }
+  };
+  const roots = steamRootsHere().filter((r) => existsSync(r));
+  return [...new Set(roots.flatMap((root) => libraryPaths(root, read)))];
+}
 
 let found;
 /**
@@ -184,19 +199,182 @@ function steamLaunch() {
  * a pgrep that could not be run or failed says nothing, and Steam's files are not edited on nothing.
  */
 function steamRunning() {
+  // Windows: tasklist's list of steam.exe. One that could not be run says nothing, taken as running.
+  if (process.platform === 'win32') {
+    const r = spawnSync('tasklist', ['/FI', 'IMAGENAME eq steam.exe', '/NH'], { encoding: 'utf8', windowsHide: true });
+    return r.status !== 0 || /steam\.exe/i.test(r.stdout ?? '');
+  }
   const name = { darwin: 'steam_osx', linux: 'steam' }[process.platform];
   return name !== undefined && spawnSync('pgrep', ['-x', name]).status !== 1;
 }
 
-/** Asks Steam on a Mac to quit, then waits up to 40 s for it to go. It goes even when osascript says "User canceled". */
-function quitSteam() {
+/** Waits up to 40 s for Steam to go. */
+function steamGone() {
   return new Promise((resolve) => {
-    execFile('osascript', ['-e', 'quit app "Steam"'], () => {
-      const until = Date.now() + 40_000;
-      const look = () => (!steamRunning() || Date.now() > until ? resolve() : setTimeout(look, 500));
-      look();
+    const until = Date.now() + 40_000;
+    const look = () => (!steamRunning() || Date.now() > until ? resolve() : setTimeout(look, 500));
+    look();
+  });
+}
+
+/** Asks Steam on a Mac to quit, then waits for it to go. It goes even when osascript says "User canceled". */
+function quitSteam() {
+  return new Promise((resolve) => execFile('osascript', ['-e', 'quit app "Steam"'], () => resolve())).then(steamGone);
+}
+
+/**
+ * Linux's Steam run with `args`, left to itself: its own command, else Flathub's Steam. Its environment is this app's
+ * without the AppImage's libraries or a Steam launch's runtime and overlay, which are not Steam's own. Whether it
+ * started.
+ */
+function runSteam(args) {
+  const env = { ...process.env };
+  for (const name of ['LD_LIBRARY_PATH', 'LD_PRELOAD', 'APPDIR', 'APPIMAGE', 'ARGV0', 'OWD']) delete env[name];
+  const tries = [
+    ['steam', args],
+    ['flatpak', ['run', 'com.valvesoftware.Steam', ...args]],
+  ];
+  return new Promise((resolve) => {
+    const next = (i) => {
+      if (i >= tries.length) return resolve(false);
+      const child = spawn(tries[i][0], tries[i][1], { env, detached: true, stdio: 'ignore' });
+      child.once('error', () => next(i + 1));
+      child.once('spawn', () => {
+        child.unref();
+        resolve(true);
+      });
+    };
+    next(0);
+  });
+}
+
+/** Asks Linux's Steam to quit (steam -shutdown), then waits for it to go. */
+const quitSteamLinux = () => runSteam(['-shutdown']).then(steamGone);
+
+/**
+ * Whether Linux's Steam may be closed from here, to give its cloud rules MacOS (steamSetup.cjs linuxCloudSetup): not
+ * from the Flatpak, whose sandbox cannot see Steam running, and not under Steam (a Steam launch, or Game Mode, where
+ * Steam is the session), which quitting would end.
+ */
+const linuxCloudHere = () => SYSTEM === 'linux' && !asFlatpak && !steamMode && !inGamescope;
+
+/** Linux's Steam folders and Steam itself, for its cloud rules. */
+const linuxWhere = () => ({
+  fs,
+  roots: steamRootsHere(),
+  steamRunning,
+  quitSteam: quitSteamLinux,
+  openSteam: () => void runSteam([]),
+});
+
+/** Windows' steam.exe, in the first Steam folder that has one (the registry's first), else null. */
+const steamExe = () => steamRootsHere().map((r) => join(r, 'steam.exe')).find((p) => existsSync(p)) ?? null;
+
+/** Windows' Steam run with `args`, left to itself; whether it started. */
+function runSteamWindows(args) {
+  const exe = steamExe();
+  if (!exe) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const child = spawn(exe, args, { detached: true, stdio: 'ignore', windowsHide: true });
+    child.once('error', () => resolve(false));
+    child.once('spawn', () => {
+      child.unref();
+      resolve(true);
     });
   });
+}
+
+/** Windows' Steam folders and Steam itself, for its cloud rules (macOS Sync): quit with steam.exe -shutdown. */
+const windowsWhere = () => ({
+  fs,
+  roots: steamRootsHere(),
+  steamRunning,
+  quitSteam: () => runSteamWindows(['-shutdown']).then(steamGone),
+  openSteam: () => void runSteamWindows([]),
+});
+
+/**
+ * Whether Steam's cloud rules may be fixed from here (macOS Sync), which closes Steam: Linux as linuxCloudHere says;
+ * Windows outside a Steam launch, with a steam.exe to quit and start again; never a Mac, whose own Play from Steam
+ * gives its rules MacOS.
+ */
+const cloudHere = () => (SYSTEM === 'linux' ? linuxCloudHere() : SYSTEM === 'windows' ? !steamMode && steamExe() !== null : false);
+const cloudWhere = () => (SYSTEM === 'windows' ? windowsWhere() : linuxWhere());
+
+/** Whether macOS Sync is on here: the option, with Play from Steam on (a Mac: Play from Steam alone, which fixes its own). */
+const syncOn = (o) => (SYSTEM === 'mac' ? o.macPlay : o.macSync && (SYSTEM === 'windows' ? o.playLine : o.compatTool || o.playLine));
+
+/** Steam's cloud rules for the game here (steamSetup.cjs cloudCheck), a failure to look said as unreadable. */
+function rulesHere(roots) {
+  try {
+    return steamSetup.cloudCheck(fs, roots);
+  } catch (e) {
+    return { state: 'unreadable', why: e instanceof Error ? e.message : String(e), rules: [] };
+  }
+}
+
+/**
+ * Whether Cloud saves made here reach a Mac (macOS Sync), only read: Steam's cloud rules for the game (steamSetup.cjs
+ * cloudCheck; a Mac's are its Play from Steam's, so not looked at as a fault), and how many of the account's Cloud
+ * saves Steam marked for Windows alone (stuckSaves; on a Mac, those that can't reach it), whatever the rules say - the
+ * check of what Steam did. The account is the launch's, else the one signed in last. Whether it may be fixed from
+ * here, and then whether Steam is running, which fixing the rules would close.
+ */
+function syncState(options, launch) {
+  const roots = steamRootsHere();
+  const check = rulesHere(roots);
+  const read = (path) => {
+    try {
+      return readFileSync(path, 'utf8');
+    } catch {
+      return null;
+    }
+  };
+  const root = steamFind().root ?? roots.find((r) => existsSync(r)) ?? null;
+  const account = launch ? launch.accountId : root === null ? null : accountId(root, process.env, read);
+  let stuck = null;
+  try {
+    stuck = steamSetup.stuckSaves(fs, roots, account, SYSTEM === 'mac');
+  } catch (e) {
+    console.warn('macOS Sync:', e);
+  }
+  const canFix = cloudHere();
+  return {
+    system: SYSTEM,
+    flatpak: asFlatpak,
+    deck: process.env.SteamDeck === '1' || inGamescope,
+    launch: launch !== null,
+    on: syncOn(options),
+    rules: check.state,
+    why: check.why,
+    ruleList: check.rules,
+    stuck,
+    canFix,
+    steamRunning: canFix ? steamRunning() : false,
+  };
+}
+
+/**
+ * macOS Sync's fix, what to say of it: Steam's cloud rules given MacOS where they lack it (closing Steam, so only where
+ * that may be done from here), and the saves Steam sent to Windows alone re-marked, to go up again for a Mac too; where
+ * the rules have MacOS already, only the saves, which needs no Steam closed. A Mac fixes nothing of another's.
+ */
+async function fixSync(options, launch) {
+  const s = syncState(options, launch);
+  if (SYSTEM === 'mac') return "A Mac can't change how another computer's Steam sends its saves: fix it on that computer.";
+  if (s.rules === 'needed') {
+    if (!s.canFix) return cloudRuleMessage(asFlatpak ? 'flatpak' : 'not-here');
+    return cloudRuleMessage(await steamSetup.linuxCloudSetup(cloudWhere()));
+  }
+  if (s.rules === 'unreadable')
+    return `Steam's settings for ${brand.name} couldn't be read (${s.why}), so this can't be fixed here. Copy report, and report an issue.`;
+  if ((s.stuck ?? 0) > 0) {
+    const n = steamSetup.resendSaves(fs, steamRootsHere());
+    return n > 0
+      ? `Done: ${n} ${n === 1 ? 'save goes' : 'saves go'} to Steam Cloud again, for a Mac too, when ${brand.name} next closes in Steam.`
+      : "Nothing could be changed: those saves aren't as Steam last synced them here.";
+  }
+  return cloudRuleMessage('done');
 }
 
 // This build, for the launch line: the Flatpak, the AppImage (its name has no version, so updates overwrite it and the line
@@ -241,7 +419,9 @@ function steamLineState(options) {
   let written = null;
   try {
     if (file !== null) written = fs.statSync(file).mtimeMs;
-  } catch {}
+  } catch {
+    // No settings file yet: Steam has not written the launch line since (written stays null).
+  }
   const recentlyTurnedOn = options.lineOnAt !== 0 && (written === null || written < options.lineOnAt);
   return {
     state: lineState(file === null ? null : read(file), expected, launchLineName(), recentlyTurnedOn),
@@ -255,7 +435,7 @@ const macWhere = () => ({
   steamRoot: steamRoots({ platform: 'darwin', home: homedir(), env: process.env })[0],
   appExe: process.execPath,
   packaged: app.isPackaged,
-  keptOriginal: join(app.getPath('userData'), 'steam-appinfo-3067520.bin'),
+  keptOriginal: join(app.getPath('userData'), `steam-appinfo-${brand.steam.appId}.bin`),
   noteFile: join(app.getPath('userData'), 'steam-setup.json'),
   steamRunning,
   quitSteam,
@@ -267,9 +447,10 @@ const SYSTEM = { darwin: 'mac', win32: 'windows' }[process.platform] ?? 'linux';
  * What the Steam (beta) menu opens with: this system and build, Steam's folder (the player's home written ~, as the
  * report writes it) or null, Ultima V in its libraries, whether a Steam account is known (a launch's own, else the one
  * signed in most recently), whether Steam launched this run, the launch line this copy would use, and on a Mac whether
- * Steam is running, which turning the option off would quit. Only reads.
+ * Steam is running, which turning the option off would quit; and whether Cloud saves made here reach a Mac (macOS
+ * Sync, syncState). Only reads.
  */
-function steamStatus(launch) {
+function steamStatus(launch, options) {
   const f = steamFind();
   const root = f.root ?? steamRootsHere().find((r) => existsSync(r)) ?? null;
   const read = (path) => {
@@ -290,6 +471,7 @@ function steamStatus(launch) {
     launch: launch !== null,
     line: launchLineHere(),
     ...(SYSTEM === 'mac' ? { steamRunning: root !== null && steamRunning() } : {}),
+    sync: syncState(options, launch),
   };
 }
 
@@ -318,7 +500,7 @@ function reportFacts(options, launch, page) {
   let cloudCharacters = null;
   if (cloud && launch.dir) {
     try {
-      const ids = JSON.parse(loadAll(launch.dir)?.['ultima5.characters'] ?? '').ids;
+      const ids = JSON.parse(loadAll(launch.dir)?.[`${brand.id}.characters`] ?? '').ids;
       cloudCharacters = Array.isArray(ids) ? ids.length : 0;
     } catch {
       cloudCharacters = 0;
@@ -357,6 +539,7 @@ function reportFacts(options, launch, page) {
     macPatched: SYSTEM === 'mac' && root !== null ? steamSetup.macPatched(macWhere()) : null,
     macReapplied: SYSTEM === 'mac' ? macReapplied : null,
     cloudCharacters,
+    sync: syncState(options, launch),
   };
 }
 
@@ -365,6 +548,7 @@ const optionEffects = {
   line: launchLineHere,
   installTool: () => (asFlatpak || appImage ? steamSetup.installCompatTool(fs, steamRootsHere(), { flatpak: asFlatpak, appImage }) : null),
   removeTool: () => steamSetup.removeCompatTool(fs, steamRootsHere()),
+  linuxCloud: () => (linuxCloudHere() ? steamSetup.linuxCloudSetup(linuxWhere()) : Promise.resolve(null)),
   macSetup: () => steamSetup.macSetup(macWhere()),
   macRestore: () => steamSetup.macRestore(macWhere()),
 };
@@ -390,11 +574,11 @@ function createWindow() {
     // macOS altogether (the green button, Window > Enter Full Screen, F11), so it is left unsaid otherwise.
     fullscreenable: true,
     ...(startsFullScreen(process.argv, process.env, saved) ? { fullscreen: true } : {}),
-    title: `Ultima V SP ${app.getVersion()}`,
+    title: `${brand.edition} ${app.getVersion()}`,
     icon: join(__dirname, 'build', 'icons', '256x256.png'), // the window's (packaged: package.json build.files)
     webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, preload: join(__dirname, 'preload.cjs') },
   });
-  // The page's own <title> (Ultima V SP) must not replace the window's, which carries the version.
+  // The page's own <title> (Ultima V Enhanced Edition) must not replace the window's, which carries the version.
   win.on('page-title-updated', (event) => event.preventDefault());
   win.setMenuBarVisibility(false);
   win.removeMenu();
@@ -461,11 +645,14 @@ const modeFile = join(app.getPath('userData'), 'instance.json');
 const primary = app.requestSingleInstanceLock({ steam: steamMode });
 const clash = primary ? null : clashMessage(modeFile, steamMode);
 if (primary) noteMode(modeFile, steamMode);
-else app.quit();
+// Quit at once unless there is something to say: quit before the app is ready, it never becomes ready, and the
+// message below would never be shown (a Steam Play that only flickers and returns to Play).
+else if (clash === null) app.quit();
 app.on('second-instance', (_event, _argv, _cwd, data) => {
   if (data?.steam !== steamMode) return;
   const win = BrowserWindow.getAllWindows()[0];
-  if (!win) return;
+  // No window to bring forward: said in the log, as the launch that asked has quit already.
+  if (!win) return void console.warn('second launch: no window to show');
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
@@ -474,7 +661,12 @@ app.on('second-instance', (_event, _argv, _cwd, data) => {
 app.whenReady().then(() => {
   if (!primary) {
     // Quitting: see above. The refused copy of the other mode says why first.
-    if (clash !== null) dialog.showMessageBoxSync({ type: 'info', title: 'Ultima V', message: clash });
+    if (clash !== null) {
+      // Started by Steam, the app is not the active one, and its message would open behind Steam's window.
+      if (process.platform === 'darwin') app.focus({ steal: true });
+      dialog.showMessageBoxSync({ type: 'info', title: brand.name, message: clash });
+      app.quit();
+    }
     return;
   }
   // app://ultima5/<path> -> app/<path>, confined to that folder.
@@ -510,11 +702,16 @@ app.whenReady().then(() => {
     });
   });
   // The installer's Scan for game files... (preload.cjs): the copies scan.cjs finds, only the files the page names.
-  // Only the game's own page (the app:// scheme) may ask; a frame from anywhere else is answered with no copies.
-  ipcMain.handle('scan-game-files', (event, names) =>
-    String(event.senderFrame?.url ?? '').startsWith('app://') && Array.isArray(names) && names.every((n) => typeof n === 'string')
-      ? scanForGameFiles(names)
-      : [],
+  // Only the game's own page (the app:// scheme) may ask; a frame from anywhere else is answered with no copies. The
+  // page may name a pattern for other files to read beside the names (scan.cjs readCopy); anything but a string is
+  // refused as the names are.
+  const asked = (event, names, extra) =>
+    String(event.senderFrame?.url ?? '').startsWith('app://') &&
+    Array.isArray(names) &&
+    names.every((n) => typeof n === 'string') &&
+    (extra === undefined || extra === null || typeof extra === 'string');
+  ipcMain.handle('scan-game-files', (event, names, extra) =>
+    asked(event, names, extra) ? scanForGameFiles(names, steamLibraries(), extra ?? undefined) : [],
   );
   // A Steam launch (preload.cjs u5native.steam), decided here once and answered only to the game's own page: whether
   // there is one, where the game's files are, and whether an account is known. The game's files are read from the folder
@@ -523,7 +720,13 @@ app.whenReady().then(() => {
   ipcMain.on('steam-launch', (event) => {
     event.returnValue =
       launch && String(event.senderFrame?.url ?? '').startsWith('app://')
-        ? { steam: true, game: launch.game, where: launch.where, account: launch.account }
+        ? {
+            steam: true,
+            game: launch.game,
+            where: launch.where,
+            account: launch.account,
+            deck: process.env.SteamDeck === '1',
+          }
         : { steam: false };
   });
   // What Steam has, launched by it or not (preload.cjs u5native.steam.find), and its files for the one-time take.
@@ -533,12 +736,9 @@ app.whenReady().then(() => {
       ? { steam: f.steam, game: f.game, where: f.where }
       : { steam: false, game: 'none', where: '' };
   });
-  ipcMain.handle('steam-game-files', (event, names) =>
-    steamFind().folder &&
-    String(event.senderFrame?.url ?? '').startsWith('app://') &&
-    Array.isArray(names) &&
-    names.every((n) => typeof n === 'string')
-      ? { where: steamFind().folder, files: readCopy(steamFind().folder, names) }
+  ipcMain.handle('steam-game-files', (event, names, extra) =>
+    steamFind().folder && asked(event, names, extra)
+      ? { where: steamFind().folder, files: readCopy(steamFind().folder, names, extra ?? undefined) }
       : null,
   );
   // The saves of a Steam launch (preload.cjs u5native.steam.saves, web/src/game/keyStore.ts), asked for synchronously so
@@ -654,7 +854,36 @@ app.whenReady().then(() => {
   });
   // The Steam (beta) menu (web/src/game/steamMenu.ts): what was found, and the launch line to copy. Only the game's own
   // page may ask.
-  ipcMain.handle('steam-status', (event) => (fromGame(event) ? steamStatus(launch) : null));
+  ipcMain.handle('steam-status', (event) => (fromGame(event) ? steamStatus(launch, readOptions(optionsFile)) : null));
+  // Whether Cloud saves made here reach a Mac (macOS Sync, syncState), for the title's warning (boot.ts): read once a
+  // launch, and again after a fix.
+  let sync = null;
+  ipcMain.on('steam-sync', (event) => {
+    if (!fromGame(event)) return void (event.returnValue = null);
+    try {
+      sync ??= syncState(readOptions(optionsFile), launch);
+    } catch (e) {
+      console.warn('macOS Sync:', e);
+    }
+    event.returnValue = sync;
+  });
+  // macOS Sync's fix (fixSync), from the Steam (beta) menu or the title's warning: what to say. One at a time with the
+  // options, which close Steam too; the state read again after.
+  ipcMain.handle('steam-fix-cloud', (event) => {
+    if (!fromGame(event)) return null;
+    const run = async () => {
+      try {
+        return await fixSync(readOptions(optionsFile), launch);
+      } catch (e) {
+        return `That didn't work: ${e instanceof Error ? e.message : String(e)}`;
+      } finally {
+        sync = null;
+      }
+    };
+    const fixed = switching.then(run);
+    switching = fixed.catch(() => undefined);
+    return fixed;
+  });
   ipcMain.handle('steam-launch-line', (event) => (fromGame(event) ? launchLineHere() : null));
   // Whether the launch line Steam saved is this copy's (steamLineState above), for the Steam (beta) menu.
   ipcMain.handle('steam-line-state', (event) => (fromGame(event) ? steamLineState(readOptions(optionsFile)) : null));
@@ -689,6 +918,9 @@ app.whenReady().then(() => {
   // moment at most, and nothing more if it is not answered.
   let closed = false;
   app.on('will-quit', (event) => {
+    // Going: the one-copy lock let go now, so that a launch while this copy finishes quitting - or should it never
+    // finish - starts a copy of its own, rather than being handed to this one and quitting unseen.
+    app.releaseSingleInstanceLock();
     if (closed) return;
     closed = true;
     event.preventDefault();
@@ -706,6 +938,26 @@ app.whenReady().then(() => {
     })
       .then((r) => r.result !== 'not from a shortcut' && console.log('steam artwork:', JSON.stringify(r)))
       .catch(() => {});
+    // Play from Steam's compatibility tool on, on Linux: its launcher brought up to date with this version's.
+    try {
+      if (SYSTEM === 'linux' && readOptions(optionsFile).compatTool) {
+        const changed = steamSetup.refreshCompatTool(fs, steamRootsHere(), { flatpak: asFlatpak, appImage });
+        if (changed.length > 0) console.log('steam compatibility tool updated:', changed.length);
+      }
+    } catch (e) {
+      console.warn('steam compatibility tool not updated:', e);
+    }
+    // macOS Sync on, on Linux or Windows, outside Steam: MacOS put back in the game's cloud rules if Steam has replaced
+    // its entry and is closed.
+    try {
+      if (SYSTEM !== 'mac' && syncOn(readOptions(optionsFile)) && cloudHere()) {
+        const state = steamSetup.linuxCloudReapply(cloudWhere());
+        if (state !== 'ready') console.log('steam cloud rules:', state);
+        sync = null;
+      }
+    } catch (e) {
+      console.warn('steam cloud rules not re-applied:', e);
+    }
     // Play from Steam on, on a Mac: its cache entry given our launch again if Steam has replaced it (or left for a start
     // with Steam closed).
     try {
@@ -737,7 +989,10 @@ app.whenReady().then(() => {
       const until = Date.now() + 30_000;
       const look = async () => {
         try {
-          const ok = await win.webContents.executeJavaScript("!!(window.u5 || document.getElementById('installer'))");
+          // The game running (the global its page sets, brand.cjs: window.u5), or the installer, waiting for its files.
+          const ok = await win.webContents.executeJavaScript(
+            `!!(window[${JSON.stringify(brand.global)}] || document.getElementById('installer'))`,
+          );
           if (!ok && Date.now() < until) {
             setTimeout(() => void look(), 500);
             return;

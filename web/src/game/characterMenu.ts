@@ -7,30 +7,58 @@
  * game files.
  */
 
-import type { Game } from './game.ts';
-import { choose, confirm, transferLines, type Item, type Setting } from './menu.ts';
-import { Save } from './save.ts';
-import { avatarName, characters, deleteCharacter, fromBase64, savedWhen, savedWhere, type Character, type SaveData } from './storage.ts';
+import { GAME_NAME } from '../brand.ts';
+import type { GameCore } from './gameCore.ts';
+import { choose, confirm, transferLines, WIDTH, type Item, type Setting } from './menu.ts';
+import { characters, deleteCharacter, savedWhen, type Character } from './storage.ts';
+import { saveCodec, type StoredSave } from './saveCodec.ts';
 
 /** How many lines of the list each character takes. */
 const LINES = 3;
 
 /** A character's name, or what stands for none. */
-const nameOf = (c: Character): string => avatarName(c.data) || 'The nameless';
+const nameOf = (c: Character): string => saveCodec().avatarName(c.data) || 'The nameless';
 
-/** A save as a character's card: their name and level, to be chosen; where they are and when they saved, in grey. */
-export function cardOf(g: Game, data: SaveData): Item[] {
-  const level = new Save(fromBase64(data.save)).members[0].level;
-  const where = savedWhere(g, data);
+/**
+ * A save as a character's card: their name and level, to be chosen; in grey, where they are and when they saved.
+ * The game's word for them (SaveCodec cardDetail), where it has one, stands before where they are ("Bard, Britain"),
+ * off the first line so a long name still fits; it is left off where the two would run past the box.
+ */
+export function cardOf(g: GameCore, stored: StoredSave): Item[] {
+  const codec = saveCodec();
+  const level = codec.level(stored);
+  const where = codec.where(g, stored);
+  const detail = codec.cardDetail?.(stored);
+  const place = where.charAt(0).toUpperCase() + where.slice(1);
   return [
-    { label: `${avatarName(data) || 'The nameless'}, level ${level}` },
-    { label: where.charAt(0).toUpperCase() + where.slice(1), enabled: false },
-    { label: savedWhen(data.written), enabled: false },
+    { label: `${codec.avatarName(stored) || 'The nameless'}, level ${level}` },
+    { label: detail && `${detail}, ${place}`.length <= WIDTH ? `${detail}, ${place}` : place, enabled: false },
+    { label: savedWhen(stored.written), enabled: false },
   ];
 }
 
-/** A character's lines: their last save's card. */
-const linesOf = (g: Game, c: Character): Item[] => cardOf(g, c.data);
+/**
+ * The cards of `saves`, one after another: where a card would read just as one before it, word for word, its first
+ * line ends "(2)", "(3)"... that the two can be told apart (two Avatars of one name made in the same minute).
+ */
+export function cardsOf(g: GameCore, saves: StoredSave[]): Item[] {
+  const seen = new Map<string, number>();
+  return saves.flatMap((stored) => {
+    const card = cardOf(g, stored);
+    const text = card.map((it) => it.label).join('\n');
+    const n = (seen.get(text) ?? 0) + 1;
+    seen.set(text, n);
+    if (n > 1) card[0] = { ...card[0], label: `${card[0].label} (${n})` };
+    return card;
+  });
+}
+
+/** The characters' lines: each one's last save's card. */
+const linesOf = (g: GameCore, all: Character[]): Item[] =>
+  cardsOf(
+    g,
+    all.map((c) => c.data),
+  );
 
 /** A box drawn after the first has the title put back under it first (`redraw`), so none shows round a smaller one. */
 function boxes(redraw: () => Promise<void>): () => Promise<void> {
@@ -45,15 +73,9 @@ function boxes(redraw: () => Promise<void>): () => Promise<void> {
  * Whom to delete, from the characters `all` (one or many), and asked again by name, No first; deleted with all their
  * saves if Yes. True if one was. `box` readies the screen for each box.
  */
-async function deleteOne(g: Game, all: Character[], box: () => Promise<void>): Promise<boolean> {
+async function deleteOne(g: GameCore, all: Character[], box: () => Promise<void>): Promise<boolean> {
   await box();
-  const d = await choose(
-    g,
-    'Delete whom?',
-    all.flatMap((c) => linesOf(g, c)),
-    0,
-    true,
-  );
+  const d = await choose(g, 'Delete whom?', linesOf(g, all), 0, true);
   if (d < 0) return false;
   const c = all[Math.floor(d / LINES)];
   await box();
@@ -66,7 +88,7 @@ async function deleteOne(g: Game, all: Character[], box: () => Promise<void>): P
  * The title's Delete Character: whom, from every character kept - the only one too, which the picker (two or more)
  * cannot offer - asked twice. True if one was deleted. `redraw` as pickCharacter's.
  */
-export async function deleteCharacterMenu(g: Game, redraw: () => Promise<void>): Promise<boolean> {
+export async function deleteCharacterMenu(g: GameCore, redraw: () => Promise<void>): Promise<boolean> {
   const all = characters();
   return all.length > 0 && deleteOne(g, all, boxes(redraw));
 }
@@ -76,13 +98,13 @@ export async function deleteCharacterMenu(g: Game, redraw: () => Promise<void>):
  * line) - or null for B, or where a deletion has left one or none (the title, to go on from there). In a box of its
  * own over the title's picture, which `redraw` puts back under each box after the first.
  */
-export async function pickCharacter(g: Game, redraw: () => Promise<void>): Promise<Character | null> {
+export async function pickCharacter(g: GameCore, redraw: () => Promise<void>): Promise<Character | null> {
   const box = boxes(redraw);
   for (;;) {
     const all = characters();
     if (all.length < 2) return null;
     await box();
-    const items: Item[] = [...all.flatMap((c) => linesOf(g, c)), { label: '', enabled: false }, { label: 'Delete a character...' }];
+    const items: Item[] = [...linesOf(g, all), { label: '', enabled: false }, { label: 'Delete a character...' }];
     const i = await choose(g, 'Whose journey?', items, 0, true);
     if (i === -2) continue; // to be drawn anew
     if (i < 0) return null;
@@ -98,7 +120,7 @@ export async function pickCharacter(g: Game, redraw: () => Promise<void>): Promi
  * Returns 'deleted' where a character went (the title then forgets whose game it had), 'left' where the game is to be
  * taken up anew (an import, the files removed), else null.
  */
-export async function manageSavesMenu(g: Game, redraw: () => Promise<void>): Promise<'deleted' | 'left' | null> {
+export async function manageSavesMenu(g: GameCore, redraw: () => Promise<void>): Promise<'deleted' | 'left' | null> {
   const box = boxes(redraw);
   let deleted = false;
   let at = 0;
@@ -127,7 +149,7 @@ export async function manageSavesMenu(g: Game, redraw: () => Promise<void>): Pro
           if (
             !(await confirm(
               g,
-              'Forget the installed Ultima V files? The saved games are kept; the files must be installed again to play.',
+              `Forget the installed ${GAME_NAME} files? The saved games are kept; the files must be installed again to play.`,
               true,
             ))
           )
@@ -138,6 +160,9 @@ export async function manageSavesMenu(g: Game, redraw: () => Promise<void>): Pro
       },
     ];
     await box();
+    // A line greyed since it was chosen (Delete Character, the last one gone): the bar from the top again (choose then
+    // takes it to the first line it may be on), not on to the line after - Remove game files.
+    if (lines[at]?.enabled === false) at = 0;
     at = await choose(g, 'Manage Saves', lines, at, true);
     if (at === -2) continue; // to be drawn anew
     if (at < 0) return deleted ? 'deleted' : null;

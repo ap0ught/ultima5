@@ -1,9 +1,10 @@
 // Finding Steam, Ultima V's folder in it, and the account that launched the game. Everything here is pure: the
 // files it needs are read through functions the caller hands in, so it can be tried without a Steam.
 const { join } = require('node:path');
+const brand = require('./brand.cjs');
 
-/** Ultima V's app id in Steam. */
-const APP_ID = '3067520';
+/** The game's app id in Steam (brand.cjs). */
+const APP_ID = brand.steam.appId;
 
 /** A launch from Steam is one where Steam says the game is Ultima V; any other id, or none, is not. */
 function isSteamLaunch(env) {
@@ -106,7 +107,8 @@ function findGame(roots, read, exists) {
 /**
  * The account that launched the game, as the 32-bit number Steam names its userdata folders with: the low 32 bits
  * of the 64-bit SteamID that keys loginusers.vdf. It is the user Steam says launched (SteamUser), else the one
- * signed in most recently, else none.
+ * signed in most recently - marked MostRecent, or, where Steam writes no MostRecent (a Steam Deck's client, 2026),
+ * the newest timestamp, or the file's only account - else none.
  */
 function accountId(root, env, read) {
   const text = read(joinFor(root, 'config', 'loginusers.vdf'));
@@ -116,13 +118,24 @@ function accountId(root, env, read) {
   // Older files write their keys in lower case (mostrecent), so a key is matched whatever its case.
   const field = (u, name) => Object.entries(u).find(([k]) => k.toLowerCase() === name)?.[1];
   const named = env.SteamUser ? entries.find(([, u]) => field(u, 'accountname') === env.SteamUser) : undefined;
-  const found = named ?? entries.find(([, u]) => field(u, 'mostrecent') === '1');
+  const found = named ?? entries.find(([, u]) => field(u, 'mostrecent') === '1') ?? latest(entries, field);
   return found ? (BigInt(found[0]) & 0xffffffffn).toString() : null;
 }
 
-/** Where a Steam launch keeps its saves: the game's folder, then ultima5-sp, then the account that launched it. */
+/** The only account, else the one with the newest timestamp; none where that is a tie or no account has one. */
+function latest(entries, field) {
+  if (entries.length === 1) return entries[0];
+  const timed = entries
+    .map((e) => [e, Number(field(e[1], 'timestamp'))])
+    .filter(([, t]) => Number.isFinite(t) && t > 0)
+    .sort((a, b) => b[1] - a[1]);
+  if (timed.length === 0 || (timed.length > 1 && timed[0][1] === timed[1][1])) return undefined;
+  return timed[0][0];
+}
+
+/** Where a Steam launch keeps its saves: the game's folder, then its saves folder (ultima5-sp), then the account that launched it. */
 function saveDir(gameFolder, account) {
-  return join(gameFolder, 'ultima5-sp', account);
+  return join(gameFolder, brand.steam.saves, account);
 }
 
 module.exports = { saveDir, APP_ID, isSteamLaunch, parseVdf, steamRoots, libraryPaths, findGame, accountId };

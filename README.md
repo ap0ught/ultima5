@@ -9,116 +9,124 @@ ships none of the PC game: it plays your own copy.*
 **Play it:** <https://synthwave-pixel.github.io/ultima5/>
 
 The page itself carries three things of the game's: the Ultima V
-Upgrade's music in `web/public/music/`, the Apple II version's tiles, for
-the Apple ][ tile set, and the box's painting, for the key art.
+Upgrade's music in `web/public/music/`; the other machines' looks - the
+PC version's CGA tiles and dungeon pictures, and the Apple II's, the
+C64's and the Sharp X68k's tiles and dungeon pictures, with the PC's
+dungeon pictures recoloured where a machine has none of its own to be
+had; and the box's painting, for the key art.
 
-![The Modern look: a town, talk with the reply above and the words you have learned below, combat aboard a ship, a dungeon in first person and mapped whole, the journal, the cloth map, the Avatar at the mirror and the gypsy's questions](promo/features.jpg)
+![The Enhanced interface: a town, talk with the reply above and the words you have learned below, combat aboard a ship, a dungeon in first person and mapped whole, the journal, the cloth map, the Avatar at the mirror and the gypsy's questions](promo/features.jpg)
 
-![The two looks and their tile sets - Modern with Modern PC, Apple ][ or PC EGA tiles, PC 1988 with PC EGA or Apple ][ - each in the world, a town, combat and a dungeon, and for the Modern look the dungeon's whole-level map](promo/looks.jpg)
+![Eight looks, newest first - Remastered, Sharp X68k, C64, PC EGA and PC CGA, each in the Enhanced interface in the world, a town, combat, a dungeon in first person and the dungeon's whole-level map](promo/looks.jpg)
 
-- [Installation](#installation) The browser, the Steam Deck, Windows,
-  macOS, Linux and Android.
+![The Apple II's looks - Apple Color, Apple //e and Apple //c in the Enhanced interface - and the Retro interface, the 1988 screen, with PC EGA and Apple Color, each in the world, a town, combat and a dungeon](promo/looks-2.jpg)
+
+- [Installation](#installation) The web, iPhone and iPad, Windows,
+  macOS, the Steam Deck, Linux and Android.
 - [New to Ultima V?](#new-to-ultima-v) Get it running and find your feet.
 - [Played it in 1988?](#played-it-in-1988) What is the same and what
   is new.
 - [Design notes](#design-notes) The thinking behind the changes, for the
   curious and for game designers.
+- [Advanced](docs/advanced.md) Command-line options and how updates
+  work, for players who want more control.
 - [Developer notes](docs/developer-notes.md) Building, testing and
   finding your way round the code.
 - [Credits](#credits) Whose work the port is built on.
 
 ## Installation
 
-Every build asks, the first time, for your own copy of the game: its
-folder, its files or a `.zip` (GOG sells it in
-[Ultima 4+5+6](https://www.gog.com/en/game/ultima_456), and the Internet
-Archive has it). The files are checked and kept on your device, and never
-leave it. The desktop app's Scan for game files... finds the copy itself:
-beside the app, at home, and where GOG and the Linux launchers install
-games.
+Every version needs your own copy of the 1988 game, from GOG's
+[Ultima 4+5+6](https://www.gog.com/en/game/ultima_456),
+[Ultima V on Steam](https://store.steampowered.com/app/3067520/), or the
+Internet Archive. The first time, it asks for the game's folder, its files
+or a `.zip`, and the files stay on your device. On the desktop, Scan for
+game files... finds them for you, and Steam's copy is found by itself.
 
-- **Browser**: <https://synthwave-pixel.github.io/ultima5/>. Nothing to
-  install. Chrome, Edge and Android offer to add it as an app, and it
-  works offline after the first visit. On iOS use Share, then Add to Home
-  Screen.
-- **Steam Deck**: the game installs as a Flatpak from Desktop Mode, in a
-  few minutes, and then lives in your Game Mode library.
-  1. Switch to Desktop Mode: press the Steam button, choose Power, then
-     Switch to Desktop.
-  2. If the Deck has never had a password, give it one: open Konsole and
-     run `passwd`, choosing any password you like. Discover needs it once,
-     when it registers the game's repository, and it is also what `sudo`
-     asks for; nothing else changes.
-  3. Open this page in a browser there (if the Deck has none yet,
-     Discover, its app store, installs Firefox) and tap
-     [install Ultima V](https://synthwave-pixel.github.io/ultima5/flatpak/ultima5.flatpakref).
-     The browser saves a small file; open it from the browser's downloads
-     and Discover shows Ultima V with an Install button, and asks for the
-     password that first time. Updates also arrive in Discover with every
-     other Flatpak's, with no prompt.
-  4. Start Ultima V once, still in Desktop Mode (Discover's Launch
-     button, or the application menu). Flatpak asks "Update Ultima V?";
-     choose Update. That lets the game update itself from then on, Game
-     Mode included, where the question can't be asked. You can quit
-     straight away.
-  5. Open Steam, still in Desktop Mode. Click Add a Game at the bottom
-     left, then Add a Non-Steam Game, tick Ultima V in the list, and click
-     Add Selected Programs.
-  6. Return to Game Mode with the icon on the desktop, or restart. The
-     game is in your library under Non-Steam. If the controls do not
-     respond, open the shortcut's controller settings and pick a Gamepad
-     template.
-  7. The first time you play it from Steam, the game gives its library
-     entry its own artwork (cover, banner and logo); Steam shows it the
-     next time Steam starts. Artwork you have set yourself is never
-     replaced.
+### Web
 
-  The same link works on any Linux desktop with Flatpak, and the
-  terminal line below installs per user with no password at all.
-- **Windows and macOS**: the installers on the
-  [Releases page](https://github.com/synthwave-pixel/ultima5/releases/latest),
-  a Windows installer or portable `.exe` and an Apple Silicon `.dmg`
-  (macOS 13 or later; Intel Macs: use the browser). The Windows installer
-  then keeps itself up to date; the macOS app and the portable `.exe` say
-  when a newer version is out. They are unsigned, so each system asks once:
-  - Windows: SmartScreen asks; choose More info, then Run anyway.
-  - macOS: the first launch is refused. Open System Settings, choose
-    Privacy & Security, scroll down to Security and click Open Anyway
-    beside Ultima V. Or, in Terminal, once:
-    `xattr -dr com.apple.quarantine "/Applications/Ultima V.app"`. If
-    macOS later asks to let Ultima V use the microphone (it can when the
-    sound plays through a USB microphone or headset), choose Don't Allow:
-    the game never uses it, and the sound plays on.
+[**Play now**](https://synthwave-pixel.github.io/ultima5/) in any modern browser. Nothing to install, and it
+works offline after the first visit.
 
-    <img src="docs/macos-open-anyway.png" alt="System Settings, Privacy &amp; Security: under Security, &quot;Ultima V&quot; was blocked to protect your Mac, with the Open Anyway button beside it" width="600">
+### iPhone and iPad
 
-- **Android**: the APK (`Ultima-V-<version>-android.apk`) on the Releases
-  page, for handhelds like the AYN Odin or the Retroid Pocket and for
-  phones and tablets. Copy it to the device and open it; Android asks once
-  to allow installs from that source. Or let
-  [Obtainium](https://github.com/ImranR98/Obtainium) install it and keep
-  it updated:
-  [add Ultima V to Obtainium](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.synthwavepixel.ultima5%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fsynthwave-pixel%2Fultima5%22%2C%22author%22%3A%22synthwave-pixel%22%2C%22name%22%3A%22Ultima%20V%22%7D)
-  on the device, or add `https://github.com/synthwave-pixel/ultima5` in
-  Obtainium by hand. iOS has no app on purpose: use the browser.
-- **Linux without Flatpak**: the AppImage,
-  [`ultima5-sp-x86_64.AppImage`](https://github.com/synthwave-pixel/ultima5/releases/latest/download/ultima5-sp-x86_64.AppImage),
-  from the Releases page; also the build to use for Steam. Make it
-  executable and run it; it keeps itself up to date. On Ubuntu 22.04 or
-  newer (and Mint, Pop!_OS...), if it won't start, install libfuse2 first:
-  `sudo apt install libfuse2t64` (`libfuse2` before Ubuntu 24.04).
+1. Open [the game](https://synthwave-pixel.github.io/ultima5/) in Safari.
+2. Tap Share, then Add to Home Screen.
+3. Play from the new icon. It keeps your save; a Safari tab loses it after
+   seven days without a visit.
 
-### Installing from a terminal
+### Windows
 
-On a Steam Deck (Konsole, in Desktop Mode) or any Linux with Flatpak, the
-same as the link above, in one line:
+1. Download the installer (`...-win-x64-setup.exe`) from
+   [Releases](https://github.com/synthwave-pixel/ultima5/releases/latest).
+2. Run it. SmartScreen asks once: choose More info, then Run anyway.
+3. It updates itself. To update by hand instead, use the portable `.exe`.
+
+### macOS
+
+Apple Silicon, macOS 13 or later. On an Intel Mac, play on the web.
+
+1. Download the `.dmg` from [Releases](https://github.com/synthwave-pixel/ultima5/releases/latest).
+2. Drag Ultima V to Applications.
+3. Launch it. If run from Applications, updates install automatically. If
+   run from another folder you will get update notifications but you will
+   have to install updates manually.
+4. If macOS asks to let Ultima V use the microphone (it can when the sound
+   plays through a headset or USB microphone), choose Don't Allow. The game
+   never uses it, and the sound plays on.
+
+### SteamOS (Steam Deck)
+
+**If you own Ultima V on Steam**, use the AppImage:
+
+1. Switch to Desktop Mode: Steam button → Power → Switch to Desktop.
+2. Download [`ultima5-sp-x86_64.AppImage`](https://github.com/synthwave-pixel/ultima5/releases/latest/download/ultima5-sp-x86_64.AppImage) and move it to your
+   home folder or `~/Applications`, where it's easy to find and won't be
+   deleted by accident.
+3. Right-click it → Properties → Permissions → Is executable.
+4. Run it. On the title screen choose Steam (beta) → Play from Steam →
+   Compat. tool, and let it restart Steam.
+5. In Steam: Ultima V → ⚙ → Properties → Compatibility → Ultima V Enhanced Edition.
+6. Return to Game Mode and press Play. If the controls don't respond, pick
+   a Gamepad template in the game's controller settings. It updates itself.
+
+**If your copy is from GOG or elsewhere**, use the Flatpak:
+
+1. Switch to Desktop Mode.
+2. If the Deck has no password yet, open Konsole and run `passwd`.
+3. Open [install Ultima V](https://synthwave-pixel.github.io/ultima5/flatpak/ultima5.flatpakref), open the downloaded file, and choose
+   Install in Discover.
+4. Start Ultima V once and choose Update when Flatpak asks. That lets it
+   update itself in Game Mode.
+5. In Steam: Add a Game → Add a Non-Steam Game → Ultima V.
+6. Return to Game Mode. If the controls don't respond, pick a Gamepad
+   template in the shortcut's controller settings.
+
+### Linux
+
+1. Download [`ultima5-sp-x86_64.AppImage`](https://github.com/synthwave-pixel/ultima5/releases/latest/download/ultima5-sp-x86_64.AppImage) and keep it in your
+   home folder or `~/Applications`.
+2. Make it executable (`chmod +x ultima5-sp-x86_64.AppImage`) and run it.
+   It updates itself.
+3. On Ubuntu 22.04 or newer (Mint, Pop!_OS...), if it won't start:
+   `sudo apt install libfuse2t64` (`libfuse2` before 24.04).
+
+Prefer Flatpak? One line installs it, and it updates with your other
+Flatpaks:
 
     flatpak install --user https://synthwave-pixel.github.io/ultima5/flatpak/ultima5.flatpakref
 
-It registers the game's repository, so `flatpak update` then updates the
-game with everything else. To remove the game and its saved data:
+To remove it and its saved data:
+`flatpak uninstall --user --delete-data com.synthwavepixel.ultima5`.
 
-    flatpak uninstall --user --delete-data com.synthwavepixel.ultima5
+### Android
+
+1. Download the `.apk` from [Releases](https://github.com/synthwave-pixel/ultima5/releases/latest) and open it on the device.
+2. Allow installs from that source when Android asks.
+
+Or let [Obtainium](https://github.com/ImranR98/Obtainium) install it and
+keep it updated:
+[add Ultima V to Obtainium](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.synthwavepixel.ultima5%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fsynthwave-pixel%2Fultima5%22%2C%22author%22%3A%22synthwave-pixel%22%2C%22name%22%3A%22Ultima%20V%22%7D).
 
 ### Your saved game
 
@@ -126,9 +134,7 @@ The game saves itself in the browser's storage (the desktop and Android
 apps each keep their own), and resumes on the next visit. Export saved
 game and Import saved game (Manage Saves on the title menu, or Settings
 in play) carry a game between browsers,
-devices and the apps, as text on the clipboard or in a file. To jump
-straight to one of the game's sights - Britain, a frigate at sea, the
-Underworld, Doom - import one of the [showcase saves](showcase/README.md).
+devices and the apps, as text on the clipboard or in a file.
 
 **Back up your saved game.** Browsers can clear a site's storage on their
 own: Safari and every other iOS browser delete it after seven days without
@@ -137,18 +143,14 @@ end of a private window. Export the game now and then. On iOS, add the
 game to the Home Screen, which keeps its storage; in a browser tab the
 game warns of this once a day.
 
-More on each build - the desktop app under Steam's Game Mode, Android's
-full screen, how the installer checks your files, and hosting the web
-game yourself - is in [Installing Ultima V](docs/install.md).
+### More
 
-### Releases
-
-Every release, with the desktop and Android downloads, is on the
-[Releases page](https://github.com/synthwave-pixel/ultima5/releases). The
-browser version always runs the newest, and offers to restart when an
-update has downloaded. The desktop and Android apps say in the game when
-a newer version is out, and offer it - the restart into it, or its
-release's page to read and download from.
+- [Steam](docs/steam.md): playing from Steam, Steam Cloud saves, and
+  adding the game to Steam, for each system.
+- [Advanced](docs/advanced.md): command-line options, how each build
+  updates, showcase saves, and hosting the web game yourself.
+- Every release is on the
+  [Releases page](https://github.com/synthwave-pixel/ultima5/releases).
 
 ## New to Ultima V?
 
@@ -169,8 +171,11 @@ is in it.
 browser. The first time, it asks for the game's folder, its files or a
 `.zip` (the desktop app can find them itself: Scan for game files...);
 they are checked and kept in your browser, and never leave your device.
-There are also builds for Windows, macOS, Linux, the Steam Deck and
-Android handhelds: see [Installation](#installation).
+
+**Own it on Steam?** [Ultima V on Steam](https://store.steampowered.com/app/3067520/)
+works too: the desktop app can now be what Steam's Play starts, using
+Steam's copy of the game, with your saves in Steam Cloud. See
+[Steam](docs/steam.md).
 
 **Controls.** A controller, the touch pad or the keyboard all work, and
 the d-pad, A and B are enough to play with: A opens a menu of what you can
@@ -245,11 +250,16 @@ reverse-engineered source of the DOS game,
 fixes. Everything new is optional. [What is new, in full](docs/features.md)
 has the whole list; the highlights:
 
-- **Two looks.** *Modern* (the default) redraws the screen at four times
-  the EGA's size, with three sets of tiles: *Modern PC* (1988's own art,
-  taken from your files, cleaned up and toned), *Apple ][* and *PC EGA*
-  (1988's tiles exactly). *PC (1988)* is the 1988
-  screen as it was, with its own tiles or the Apple ][ set. The
+- **Two interfaces and eight looks.** The *Enhanced* interface (the
+  default) redraws the screen at four times the EGA's size, with the
+  port's conveniences; *Retro* is the 1988 screen and its
+  square-by-square play. Either takes any of eight looks, each its own
+  tiles, dungeon pictures and screen frame: *Remastered* (1988's own art,
+  taken from your files, cleaned up and toned; Enhanced only), *PC EGA*
+  (1988's exactly), *PC CGA* (1988's four colours for a CGA card), and
+  Ultima V as the other computers it was made for drew it - *Apple Color*,
+  *Apple //e* and *Apple //c* (the Apple II's, in colour and on a green or
+  white monitor), *Sharp X68k* and *C64*. The
   Ultima V Upgrade's music plays where the Upgrade played it, and one
   Sound setting chooses it with its effects: Classical, Electronic or
   Ambient, each with effects in the same instruments and its magic made
@@ -270,14 +280,14 @@ has the whole list; the highlights:
   Cheats; Classic input still lets you type anything. What a townsman
   says appears in a box at the top of the view, page by page, with the
   words to say framed at its foot, so you can see who you are talking
-  to - a merchant's too, haggling and all; Settings, Dialog: Log keeps it
+  to - a merchant's too, haggling and all; Appearance, Dialog: Log keeps it
   all in the message log, as 1988 did.
 - **A journal, maps and a dungeon map** that fill in as you play, kept
   with the save. The journal's **The Path** tells how far you walk the
   path of the Avatar, in 1988's own words, never a number; under the
   Modern and Story rules it reads four parts - in word, in deed, in battle and in
   the quest - and a deed that moved it is tinted in the log.
-- **Your own Avatar** (Modern PC): five figures and your choice of skin,
+- **Your own Avatar** (Remastered): five figures and your choice of skin,
   hair and clothes, changed at any mirror. The old "Male or Female?" is
   now "How art thou addressed?", since that is all it ever decided.
 - **One setting for the rules**: Story, Modern or Classic. Modern (the
@@ -311,13 +321,15 @@ without giving up what made it itself. A few principles decide most
 things:
 
 - **Ship none of the PC game.** Like OpenMW, the engine reads everything from
-  the player's own files - even the Modern PC art is derived from the
+  the player's own files - even the Remastered art is derived from the
   original tiles as the game runs: lifted off their ground, toned, and
   repainted through small per-figure rules, so the Avatar's skin, hair and
   clothes can be recoloured without redrawing a pixel. The tile-by-tile
   record is in [standard-originals.md](docs/standard-originals.md). The
-  Apple ][ tile set is the exception: the Apple II version's own tiles,
-  which a player of the PC game would not otherwise have.
+  other computers' looks are the exception: their versions' own tiles and
+  dungeon pictures, which a player of the PC game would not otherwise
+  have, and the PC's pictures recoloured in their colours where a machine's
+  own could not be had.
 - **A controller is enough.** Every choice can be made with the d-pad, A
   and B. A prompt is always a menu, never a wait for a button you would
   have to know about; that one rule reshaped the commands, the shops, the
@@ -326,18 +338,18 @@ things:
   only words the player has heard, and only ones the game answers to;
   the journal's hints say where and who, never the mantra or the Word.
 - **Keep 1988 one setting away.** Changes to the rules are options, with
-  the original as a choice (Classic input, the Classic rules, the PC
-  (1988) look). Bugs that robbed the player are fixed; quirks that are just
+  the original as a choice (Classic input, the Classic rules, the Retro
+  interface). Bugs that robbed the player are fixed; quirks that are just
   flavour are kept.
 - **Say what a choice does.** "Male or Female?" only ever chose the words
   the Avatar is addressed with, so it now asks exactly that. Every
   setting explains itself at the foot of the list.
 - **Measure before changing.** The figures' animation pace was worked out
-  from the DOS game's own wait loop: the Modern look moves them
-  at the pace of a 1988 XT, the PC (1988) look at an AT's.
+  from the DOS game's own wait loop: the Enhanced interface moves them
+  at the pace of a 1988 XT, Retro at an AT's.
 
 [art-brief.md](docs/art-brief.md) is the brief for an artist taking the
-Modern look's art further. The modern play and the builds follow the
+Remastered look's art further. The modern play and the builds follow the
 [ultima3](https://github.com/synthwave-pixel/ultima3) port.
 
 ## Credits
@@ -353,25 +365,61 @@ the player's own copy.
   borrows (MIT, Copyright (c) 2025 Leon McNeill; see [LICENSE](LICENSE)): its
   Standard border caps (`web/public/graphics/standard-caps.png`),
   its Standard figures and painted grounds (`web/art/standard/u3/`, from
-  which `npm run tiles` draws many of the Modern look's tiles in
+  which `npm run tiles` draws many of the Remastered look's tiles in
   `standard-tiles.png`; see [its note](web/art/standard/u3/README.md)),
   and its Standard sound effects, for the effects the two games share
   (`web/src/audio/chip3.ts`).
 - **The box's painting**, by Denis Loubet for Origin Systems (1988): the
   key art - Steam's library artwork, the boot screen, the banner above
   (`art/`, `web/art/cover/`). It remains its owners'.
-- **The Apple II tiles** of the Apple ][ tile set
-  (`web/public/graphics/apple2-u5-tiles.png`): Ultima V's own, drawn by
-  Origin Systems for the Apple II version (1988), read off its Program
-  disk by `npm run apple2` (`web/tools/art/apple2.ts`). They remain their
-  owners'.
+- **The PC CGA tiles and dungeon pictures** of the PC CGA look
+  (`web/public/graphics/cga-u5-tiles.png`, `pc-cga-u5-dungeon.png`):
+  Ultima V's own, drawn by Origin Systems for the MS-DOS version's CGA
+  mode (1988), read from its `TILES.4` by `npm run cga`
+  (`web/tools/art/cga.ts`) and its `DNG1-3.4`, `ITEMS.4` and `MON0-7.4`
+  by `npm run cga-dungeon` (`web/tools/art/cgaDungeon.ts`). They remain
+  their owners'.
+- **The Apple II tiles and dungeon pictures** of the Apple Color, Apple //e
+  and Apple //c looks (`web/public/graphics/apple2-u5-tiles.png`,
+  `apple2-u5-mono.png`, `apple2-u5-dungeon.png`,
+  `apple2-u5-dungeon-mono.png`): Ultima V's own, drawn by Origin Systems
+  for the Apple II version (1988), the tiles read off its Program disk by
+  `npm run apple2` (`web/tools/art/apple2.ts`), the dungeon's walls and
+  things off its Dungeon disk by `npm run apple2-dungeon`
+  (`web/tools/art/apple2Dungeon.ts`). Its disks hold no pictures of the
+  dungeon's wandering creatures, so those, its two narrow doorways and
+  one small thing are the PC's, recoloured in the Apple's colours. They
+  remain their owners'.
+- **The Commodore 64 tiles and dungeon pictures** of the C64 look
+  (`web/public/graphics/c64-u5-tiles.png`, `c64-u5-dungeon.png`): Ultima
+  V's own, drawn by Origin Systems for the Commodore 64 version (1988),
+  the tiles read off its first disk by `npm run c64`
+  (`web/tools/art/c64.ts`), the dungeon's walls and things off its second
+  by `npm run c64-dungeon` (`web/tools/art/c64Dungeon.ts`). Its wandering
+  creatures are hardware sprites not yet decoded, so those and its two
+  narrow doorways are the PC's, recoloured. They remain their owners'.
+- **The Sharp X68000 tiles and dungeon pictures** of the Sharp X68k look
+  (`web/public/graphics/x68k-u5-tiles.png`, `x68k-u5-dungeon.png`):
+  Ultima V's own, drawn by Infinity Co., Ltd. for Pony Canyon's Japanese
+  Sharp X68000 release (1990). The tiles are from the
+  [Ultima Codex](https://wiki.ultimacodex.com/wiki/Ultima_V_internal_formats)'s
+  images of them, by `npm run x68k` (`web/tools/art/x68k.ts`); thanks to
+  devonsoft, who first put them in the game. The dungeon's walls, things
+  and creatures are read off its first disk by `npm run x68k-dungeon`
+  (`web/tools/art/x68kDungeon.ts`); it has no pictures of two narrow
+  doorways, so those are the PC's, recoloured. They remain their owners'.
 - **LairWare**, and Leon McNeill, whose Macintosh port of Ultima III,
   and its source ([beastie/ultima3](https://github.com/beastie/ultima3)), posted in 2025, the ultima3 port grew from - and so,
   through it, this one. Thank you.
 - **The fonts** in `web/public/fonts/`: IM Fell English (Igino Marini),
-  Sixtyfour (the Sixtyfour Project Authors) and UnifrakturMaguntia
-  (j. 'mach' wust, after Peter Wiegel), each under the SIL Open Font
-  License 1.1, whose text is beside it; and Britannian Runes II, whose
+  Sixtyfour (the Sixtyfour Project Authors), UnifrakturMaguntia
+  (j. 'mach' wust, after Peter Wiegel) and
+  [Atkinson Hyperlegible Mono](https://fonts.google.com/specimen/Atkinson+Hyperlegible+Mono)
+  (the Braille Institute of America, via Google Fonts), each under the
+  SIL Open Font License 1.1, whose text is beside it;
+  [OpenDyslexic](https://opendyslexic.org/) Mono (Abbie Gonzalez), under
+  the Bitstream Vera licence and Creative Commons Attribution 3.0
+  (`LICENSE-opendyslexicmono.txt`); and Britannian Runes II, whose
   maker is not known and which comes with no licence of its own, found
   through [The Almighty Guru's Game Font Database](https://www.thealmightyguru.com/GameFonts/Series-Ultima.html)
   (`SOURCE-britannianrunes.txt`).

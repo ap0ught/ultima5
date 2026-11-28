@@ -23,6 +23,8 @@ import { Status } from './save.ts';
 import { A, T } from './tiles.ts';
 import { CLASSES } from './zstats.ts';
 import { dressingOf, dressingOfActor } from './companions.ts';
+import { actor, actorSlots, party, relicsHere } from './actors.ts';
+import { itemsHere, vehiclesHere } from './objectStores.ts';
 
 /** A byte of memory: a buffer and an index. */
 export type Cell = [Uint8Array, number];
@@ -436,7 +438,7 @@ function fieldLayer(tile: number): number {
 export function overlayActors(g: Game): void {
   const s = g.s;
   if (s.mapId < 0x80) {
-    const a0 = s.actors[0];
+    const a0 = party(g);
     a0.x = s.x;
     a0.y = s.y;
     a0.z = s.level;
@@ -455,35 +457,46 @@ export function overlayActors(g: Game): void {
   // - to be seen, whatever it fell on - and whoever stands there over all.
   const order = [...Array(32).keys()].reverse();
   const combat = s.mapId >= 0x80;
-  if (combat) order.sort((a, b) => fieldLayer(s.actors[a].tile) - fieldLayer(s.actors[b].tile));
-  for (const i of order) {
-    const a = s.actors[i];
-    if (a.tile === 0) continue;
-    let vx = a.x;
-    let vy = a.y;
+  if (combat) order.sort((a, b) => fieldLayer(actor(g, a).tile) - fieldLayer(actor(g, b).tile));
+  /** One figure drawn: `slot` its place in the table (0 the party), -1 for a thing from the stores. */
+  const figure = (tile: number, anim: number, x: number, y: number, z: number, slot: number): void => {
+    let vx = x;
+    let vy = y;
     if (s.mapId < 0x80) {
       vx = (vx - (s.x - 5)) & 0xff;
       vy = (vy - (s.y - 5)) & 0xff;
-      if (a.z !== s.level || vx > 10 || vy > 10) continue;
+      if (z !== s.level || vx > 10 || vy > 10) return;
     }
     const v = viewAt(g, vx, vy);
     // The Standard look shows the party wherever it stands, the Underworld's dark (0xff, which is also the view's
     // "unseen") too: the Amulet worn, the party walks it, and was not drawn - in 1988 as here in the EGA look.
-    const party = i === 0 && s.mapId < 0x80 && g.options.tileSet === 'standard';
-    if (a.anim === 0 || (v === 0xff && !party) || v === T.T87) continue;
-    if ((a.tile & 0xfc) === 0xe8 || a.tile === 0x1e || a.tile === 0x1f) {
-      if (v !== 0 || (combat && a.tile === 0x1e)) putActor(g, vx, vy, a.anim);
-    } else if (a.anim === 0x1d || a.anim === 0x1e) {
-      putActor(g, vx, vy, a.anim);
-    } else if (a.tile === 0x5c) {
+    const party = slot === 0 && s.mapId < 0x80 && g.options.tileSet === 'standard';
+    if (anim === 0 || (v === 0xff && !party) || v === T.T87) return;
+    if ((tile & 0xfc) === 0xe8 || tile === 0x1e || tile === 0x1f) {
+      if (v !== 0 || (combat && tile === 0x1e)) putActor(g, vx, vy, anim);
+    } else if (anim === 0x1d || anim === 0x1e) {
+      putActor(g, vx, vy, anim);
+    } else if (tile === 0x5c) {
       if (v === T.Chair92) {
-        putActor(g, vx, vy, a.anim);
+        putActor(g, vx, vy, anim);
       } else {
-        placeActor(g, vx, vy, a.x, a.y, a.anim - 8);
+        placeActor(g, vx, vy, x, y, anim - 8);
       }
     } else {
-      placeActor(g, vx, vy, a.x, a.y, a.anim, i === 0 && s.mapId < 0x80);
+      placeActor(g, vx, vy, x, y, anim, slot === 0 && s.mapId < 0x80);
     }
+  };
+  // Drawn first, so that whoever stands on the same square is drawn over them (1988's layering): the things lying
+  // about, then the vehicles left about (objectStores.ts).
+  if (!combat) {
+    for (const it of itemsHere(g)) figure(it.tile, it.tile, it.x, it.y, it.z, -1);
+    for (const r of relicsHere(g)) figure(r.thing.tile, r.thing.tile, r.x, r.y, r.z, -1);
+    for (const v of vehiclesHere(g)) figure(v.tile, v.tile, v.x, v.y, v.z, -1);
+  }
+  for (const i of order) {
+    const a = actor(g, i);
+    if (a.tile === 0) continue;
+    figure(a.tile, a.anim, a.x, a.y, a.z, i);
   }
 }
 
@@ -537,12 +550,20 @@ export function groundAmong(t: number, at: (dx: number, dy: number) => number | 
   return best;
 }
 
-/** The ground most of the squares round view square (x, y) show (those beside it counting twice those at its corners). */
+/**
+ * The ground most of the squares round view square (x, y) show (those beside it counting twice those at its corners).
+ * In a towne, a square beyond the view is read from its map: left out, a fence at the edge in the grass had too few
+ * squares round it to go by, and stood on the cobbles a towne falls back to (issue #44).
+ */
 export function groundAround(g: Game, x: number, y: number): number {
+  const s = g.s;
   return groundAmong(
     -1,
     (dx, dy) => {
-      if (x + dx < 0 || x + dx > 10 || y + dy < 0 || y + dy > 10) return undefined;
+      if (x + dx < 0 || x + dx > 10 || y + dy < 0 || y + dy > 10) {
+        const [mx, my] = [s.x - 5 + x + dx, s.y - 5 + y + dy];
+        return g.inTown && mx >= 0 && my >= 0 && mx < 32 && my < 32 ? tileAt(g, mx, my) : undefined;
+      }
       const v = viewAt(g, x + dx, y + dy);
       return v !== 0 ? v : g.groundMap[(y + dy) * 16 + x + dx];
     },
@@ -629,17 +650,45 @@ export function animateParty(): void {
   }
 }
 
+/** How many walk in a settlement's line: the leader and three behind (the owner, 2026-11-26). */
+const LINE = 4;
+
+/**
+ * Who walks in a settlement's line, by the members' states (`statuses`, in party order): the living who are awake, at
+ * most LINE of them. The leader is the Avatar where alive and awake, else the first who is; after the leader the
+ * poisoned are chosen first, then the rest in party order; the chosen walk in party order. Where nobody is awake, the
+ * first living leads alone, asleep (as the line was before); where nobody lives, nobody.
+ */
+export function lineMembers(statuses: readonly number[]): number[] {
+  const awake = statuses.flatMap((v, m) => (v !== Status.Dead && v !== Status.Sleeping ? [m] : []));
+  if (!awake.length) {
+    const living = statuses.findIndex((v) => v !== Status.Dead);
+    return living < 0 ? [] : [living];
+  }
+  const [leader, ...rest] = awake;
+  const poisoned = rest.filter((m) => statuses[m] === Status.Poisoned);
+  const chosen = [...poisoned, ...rest.filter((m) => statuses[m] !== Status.Poisoned)].slice(0, LINE - 1);
+  return [leader, ...chosen.sort((a, b) => a - b)];
+}
+
 /**
  * The living members as they are drawn on the map, in marching order (the dead are left out): each class's figure as
- * a fight draws it - the Avatar's the walking Avatar - in the frame of their walk, in the tint of their state.
+ * a fight draws it - the Avatar's the walking Avatar - in the frame of their walk, in the tint of their state. With
+ * `line`, only those who walk in a settlement's line (lineMembers); with `includeDead`, the fallen too (the character
+ * card's party).
  */
-export function partyFigures(g: Game, includeDead = false): Figure[] {
+export function partyFigures(g: Game, line = false, includeDead = false): Figure[] {
   const s = g.s;
   const classTiles = g.data.bytes(0x1ade, 9);
   const out: Figure[] = [];
-  for (let m = 0; m < s.partySize; m++) {
+  const statuses = s.members.slice(0, s.partySize).map((p) => p.status);
+  const members = line
+    ? lineMembers(statuses)
+    : includeDead
+      ? statuses.map((_v, m) => m)
+      : statuses.flatMap((v, m) => (v === Status.Dead ? [] : [m]));
+  for (const m of members) {
     const p = s.members[m];
-    if (!includeDead && p.status === Status.Dead) continue;
     const cls = CLASSES.indexOf(String.fromCharCode(p.cls));
     const tile = (classTiles[Math.max(0, cls)] & 0xfc) + partyFrames[out.length % partyFrames.length];
     out.push({ tile: 0x100 + tile, tint: FIGURE_TINT[p.status] ?? 0, dress: dressingOf(g, m) });
@@ -650,16 +699,16 @@ export function partyFigures(g: Game, includeDead = false): Figure[] {
 /**
  * The Standard look's party on foot: on Britannia and in the Underworld, its leader alone (the first living member,
  * walking) - or, with PARTY_GRID, its first four living members in a grid of two by two on the party's square (the
- * ultima3 port's); in a settlement, the first living member there and the others after it in a line, on the squares
- * it came through (g.trail). Where a square of the line is out of sight,
- * or someone else stands on it, that member is not drawn. The EGA look keeps the one figure.
+ * ultima3 port's); in a settlement, its leader and up to three after it in a line (lineMembers), on the squares it
+ * came through (g.trail). Where a square of the line is out of sight, or someone else stands on it, that member is not
+ * drawn. The EGA look keeps the one figure.
  */
 function partyOnFoot(g: Game): 'grid' | 'line' | 'one' | null {
   const s = g.s;
   if (g.options.tileSet !== 'standard' || s.partyTile !== A.Avatar) return null;
   // Out in the world the party is one figure, its leader (the first member alive), walking; or, with PARTY_GRID, the
-  // first four in a grid of two by two (the ultima3 port's). The Apple ][ tiles show the Avatar, as the Apple did.
-  if (s.mapId === 0) return g.options.tiles === 'apple2' || g.options.tiles === 'pc-ega' ? null : PARTY_GRID ? 'grid' : 'one';
+  // first four in a grid of two by two (the ultima3 port's). Every other set shows the Avatar, as its computer did.
+  if (s.mapId === 0) return g.options.tiles !== 'modern-pc' ? null : PARTY_GRID ? 'grid' : 'one';
   if (g.inTown) return 'line';
   return null;
 }
@@ -673,12 +722,12 @@ export function drawView(g: Game): void {
   const s = g.s;
   d.viewBegin?.();
   const style = partyOnFoot(g);
-  const figures = style ? partyFigures(g) : [];
+  const figures = style ? partyFigures(g, style === 'line') : [];
   // Where the party's leader stands (out of a fight: the view's middle square), so the mirror he stands before gives
   // back the Avatar as the player made it, and one anyone else stands before the original's reflection.
   const lead = s.mapId < 0x80 ? placeOf(g, 5, 5) : undefined;
   d.leader?.(lead ? { map: lead.map, x: lead.x, y: lead.y } : null);
-  // The squares the followers stand on, in the view: each the next living member after the leader.
+  // The squares the followers stand on, in the view: each the next who walks after the leader (lineMembers).
   const followers = new Map<number, Figure>();
   const followerIds = new Map<number, string>();
   if (style === 'line')
@@ -698,12 +747,12 @@ export function drawView(g: Game): void {
   // The squares where a companion stands (companions.ts): their figure drawn in their colours.
   const companions = new Map<number, Dressing>();
   if (d.dressAs)
-    s.actors.forEach((a, i) => {
+    for (const [i, a] of actorSlots(g)) {
       const dress = a.tile === 0 ? null : dressingOfActor(g, i);
-      if (!dress) return;
+      if (!dress) continue;
       const [vx, vy] = s.mapId < 0x80 ? [(a.x - (s.x - 5)) & 0xff, (a.y - (s.y - 5)) & 0xff] : [a.x, a.y];
       if (vx <= 10 && vy <= 10) companions.set(vy * 16 + vx, dress);
-    });
+    }
   /** A figure drawn as `dress`, a companion, where one is given. */
   const drawn = (dress: Dressing | null | undefined, draw: () => void): void => {
     if (!dress) return draw();
@@ -769,18 +818,18 @@ export function drawView(g: Game): void {
 function moversInView(g: Game): Map<number, string> {
   const s = g.s;
   const out = new Map<number, string>();
-  s.actors.forEach((a, i) => {
-    if (a.tile === 0 || a.anim === 0 || (i === 0 && s.mapId < 0x80)) return;
+  for (const [i, a] of actorSlots(g)) {
+    if (a.tile === 0 || a.anim === 0 || (i === 0 && s.mapId < 0x80)) continue;
     let [vx, vy] = [a.x, a.y];
     if (s.mapId < 0x80) {
       vx = (vx - (s.x - 5)) & 0xff;
       vy = (vy - (s.y - 5)) & 0xff;
-      if (a.z !== s.level) return;
+      if (a.z !== s.level) continue;
     }
-    if (vx > 10 || vy > 10 || viewAt(g, vx, vy) !== 0) return;
+    if (vx > 10 || vy > 10 || viewAt(g, vx, vy) !== 0) continue;
     const shown = actorAt(g, vx, vy);
     if (shown === (a.anim & 0xff) || shown === ((a.anim - 8) & 0xff)) out.set(vy * 16 + vx, `a${i}`);
-  });
+  }
   return out;
 }
 
@@ -808,9 +857,12 @@ export function drawReadings(g: Game): void {
   if (g.bumped.size === 0 || g.inDungeon) return;
   const s = g.s;
   const d = g.draw;
-  for (let i = 1; i < 0x20; i++) {
-    const a = s.actors[i];
-    if (a.tile !== 1) continue;
+  // The chests of the table (a fight's field, or the place's people's), and those lying in the place's item store.
+  const chests: { tile: number; x: number; y: number; z: number }[] = [...actorSlots(g, 1, 0x20)]
+    .map(([, a]) => a)
+    .filter((a) => a.tile === 1);
+  if (s.mapId < 0x80) chests.push(...itemsHere(g).filter((it) => it.tile === 1));
+  for (const a of chests) {
     let vx = a.x;
     let vy = a.y;
     if (s.mapId < 0x80) {

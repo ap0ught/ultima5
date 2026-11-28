@@ -1,21 +1,31 @@
 // Setting Steam up to play its Ultima V with this engine, and taking that away again, on each system. The player
 // turns it on and off in the title's Steam (beta) menu (steamOptions.cjs switchOption, main.cjs). On Windows there is
-// only the launch line to paste, since Steam's files are never edited there. On Linux a compatibility tool (as Boxtron does for DOS games) is a
+// only the launch line to paste, since Play from Steam edits none of Steam's files there (macOS Sync's fix alone does,
+// below). On Linux a compatibility tool (as Boxtron does for DOS games) is a
 // folder of our own in Steam's compatibilitytools.d, which Steam offers in Ultima V's Properties after a restart. On a
 // Mac, Steam has no macOS launch for the game, so its entry in Steam's app cache is given one (appinfo.cjs) that runs a
 // small launcher .app in the game's folder; that edit, and the manifest that makes Steam download the game, are only
 // made with Steam closed. Files are reached through the `fs` handed in, and Steam's state through steamRunning() and
-// quitSteam(), so all of it can be tried on temporary folders without a Steam.
+// quitSteam(), so all of it can be tried on temporary folders without a Steam. Linux's cache is given only MacOS in the
+// game's cloud save rules, as the Mac's is with its launch, so that saves uploaded from Linux reach a Mac too; so is
+// Windows', from 1.1.223 (macOS Sync).
+const { createHash } = require('node:crypto');
 const { dirname, join } = require('node:path');
-const { appEntry, macPatch, readAppinfo, writeAppinfo } = require('./appinfo.cjs');
-const { APP_ID, findGame } = require('./steam.cjs');
+const { appEntry, cloudPatch, cloudRules, macPatch, readAppinfo, writeAppinfo } = require('./appinfo.cjs');
+const { APP_ID, findGame, parseVdf } = require('./steam.cjs');
+const brand = require('./brand.cjs');
 
-const FLATPAK_ID = 'com.synthwavepixel.ultima5';
-const TOOL = 'ultima5_sp';
-const TOOL_NAME = 'Ultima V SP';
-const LAUNCHER = 'Ultima V SP.app';
-const LAUNCHER_EXE = 'Ultima V SP';
-const INSTALLDIR = 'Ultima V';
+const FLATPAK_ID = brand.appId;
+const TOOL = brand.steam.tool;
+// The names Steam and the Dock show; the launcher's files keep the names they were first written by ("SP", once the
+// edition's), so a setup made before is found and replaced, not left beside a new one.
+const TOOL_NAME = brand.edition;
+const LAUNCHER = `${brand.steam.launcher}.app`;
+const LAUNCHER_EXE = brand.steam.launcher;
+const INSTALLDIR = brand.steam.installDir;
+const GAME = brand.name;
+/** The saves folder, as Steam's record of the cloud names a file in it. */
+const SAVES = `${brand.steam.saves}/`;
 const OVERRIDE = 'flatpak override --user --talk-name=org.freedesktop.Flatpak com.valvesoftware.Steam';
 
 /** A string as one word to a POSIX shell, whatever is in it. */
@@ -61,39 +71,57 @@ const toolManifestVdf = `"manifest"
 
 /**
  * The tool's launcher. Steam runs it with a verb and its own command for the game, which is ignored: run and
- * waitforexitandrun start the engine in its place, and stay until it closes; anything else Steam asks is answered with
- * nothing. Chosen for any game but Ultima V, it says so rather than starting Ultima V. Inside Flatpak Steam's sandbox
- * the host is only reached through flatpak-spawn, which Steam needs leave for; without it, the launcher says what to
- * run. flatpak-spawn starts the engine with the host's environment, so Steam's own is passed on.
+ * waitforexitandrun start the engine in its place, and stay until it closes; anything else Steam asks - it calls with
+ * other verbs, for app 0 among others - is answered quietly with nothing. Asked to start any game but Ultima V, it says
+ * so rather than starting Ultima V. Running as the game's tool keeps the engine inside Steam's launch of it, which is
+ * how Game Mode knows the window is the game's (a launch line put it outside, and Game Mode waited on it for ever).
+ *
+ * Steam's own runtime libraries (LD_LIBRARY_PATH) and its overlay (LD_PRELOAD) are taken away before the engine starts:
+ * with them the AppImage hung before it drew anything, and the overlay crashed Chromium's zygote. The AppImage is
+ * started with --no-sandbox, as its own menu entry starts it: the sandbox's choice is made before the app's own code
+ * runs, so the app can't make it later (main.cjs). The Flatpak keeps its own sandbox.
+ *
+ * Inside Flatpak Steam's sandbox the host is only reached through flatpak-spawn, which Steam needs leave for; without
+ * it, the launcher says what to run. flatpak-spawn starts the engine with the host's environment, so Steam's own is
+ * passed on.
  */
 function launchScript({ flatpak, appImage }) {
-  const target = flatpak ? `flatpak run ${FLATPAK_ID}` : shellQuote(appImage);
+  const target = flatpak ? `flatpak run ${FLATPAK_ID}` : `${shellQuote(appImage)} --no-sandbox`;
   return `#!/bin/sh
-# ${TOOL_NAME}: written by the Ultima V app so that Steam's Ultima V plays with its engine.
-# Steam names the game in SteamAppId, SteamGameId or STEAM_COMPAT_APP_ID, as its version has it.
-case "${APP_ID}" in
-  "$SteamAppId"|"$SteamGameId"|"$STEAM_COMPAT_APP_ID") ;;
-  *)
-    echo "${TOOL_NAME} only plays Ultima V (Steam app ${APP_ID})." >&2
-    echo "Choose another compatibility tool for this game in its Properties, under Compatibility." >&2
-    exit 1
-    ;;
-esac
+# ${TOOL_NAME}: written by the ${GAME} app so that Steam's ${GAME} plays with its engine.
 case "$1" in
   run|waitforexitandrun) ;;
   *) exit 0 ;;
 esac
-# The engine reads the app id from the environment: say it is Ultima V's, whichever name Steam gave it by.
+# Steam names the game in SteamAppId, SteamGameId or STEAM_COMPAT_APP_ID, as its version has it.
+case "${APP_ID}" in
+  "$SteamAppId"|"$SteamGameId"|"$STEAM_COMPAT_APP_ID") ;;
+  *)
+    echo "${TOOL_NAME} only plays ${GAME} (Steam app ${APP_ID})." >&2
+    echo "Choose another compatibility tool for this game in its Properties, under Compatibility." >&2
+    exit 1
+    ;;
+esac
+# The engine reads the app id from the environment: say it is ${GAME}'s, whichever name Steam gave it by.
 export SteamAppId=${APP_ID}
+# Steam's runtime libraries hang the engine, and its overlay crashes it: the engine brings its own libraries.
+unset LD_LIBRARY_PATH LD_PRELOAD
+# Of what Steam passes on (${GAME}'s own DOS command, and the player's launch options), only the app's update flags.
+flags=
+for a in "$@"; do
+  case "$a" in
+    --no-auto-update|--no-update-check) flags="$flags $a" ;;
+  esac
+done
 if [ "$FLATPAK_ID" = "com.valvesoftware.Steam" ]; then
   if ! flatpak-spawn --host true >/dev/null 2>&1; then
-    echo "Steam from Flathub needs leave to start Ultima V. Run this once, then restart Steam:" >&2
+    echo "Steam from Flathub needs leave to start ${GAME}. Run this once, then restart Steam:" >&2
     echo "  ${OVERRIDE}" >&2
     exit 1
   fi
-  exec flatpak-spawn --host --env="SteamAppId=$SteamAppId" --env="SteamGameId=$SteamGameId" --env="SteamUser=$SteamUser" ${target}
+  exec flatpak-spawn --host --env="SteamAppId=$SteamAppId" --env="SteamGameId=$SteamGameId" --env="SteamUser=$SteamUser" ${target}$flags
 fi
-exec ${target}
+exec ${target}$flags
 `;
 }
 
@@ -133,6 +161,31 @@ function installCompatTool(fs, roots, launcher) {
   return written;
 }
 
+/**
+ * The compatibility tool written again where it is installed, so that a newer app's launcher replaces an older one's
+ * and follows an AppImage that was moved (each start, while the option is on). A Steam folder without it is left alone,
+ * and so is a tool that starts the other build - the Flatpak's, started from the AppImage, or the other way - so that
+ * two builds each set up do not take it from each other. Gives the folders that changed.
+ */
+function refreshCompatTool(fs, roots, launcher) {
+  if (!launcher.flatpak && !launcher.appImage) return [];
+  const changed = [];
+  for (const root of existingRoots(fs, roots)) {
+    const dir = toolDir(root);
+    const now = readOr(fs, join(dir, 'launch.sh'), null);
+    if (now === null || now.includes(`flatpak run ${FLATPAK_ID}`) !== !!launcher.flatpak) continue;
+    const files = [
+      ['compatibilitytool.vdf', compatToolVdf, undefined],
+      ['toolmanifest.vdf', toolManifestVdf, undefined],
+      ['launch.sh', launchScript(launcher), 0o755],
+    ];
+    if (files.every(([name, text]) => readOr(fs, join(dir, name), null) === text)) continue;
+    for (const [name, text, mode] of files) writeIfChanged(fs, join(dir, name), text, mode);
+    changed.push(dir);
+  }
+  return changed;
+}
+
 /** Whether any Steam folder has the compatibility tool. */
 function hasCompatTool(fs, roots) {
   return roots.some((root) => fs.existsSync(join(toolDir(root), 'launch.sh')));
@@ -161,9 +214,13 @@ const infoPlist = `<?xml version="1.0" encoding="UTF-8"?>
 \t<key>CFBundleExecutable</key>
 \t<string>${LAUNCHER_EXE}</string>
 \t<key>CFBundleIdentifier</key>
-\t<string>com.synthwavepixel.ultima5.steam</string>
+\t<string>${brand.launcherId}</string>
 \t<key>CFBundleName</key>
-\t<string>${LAUNCHER_EXE}</string>
+\t<string>${GAME}</string>
+\t<key>CFBundleDisplayName</key>
+\t<string>${TOOL_NAME}</string>
+\t<key>CFBundleIconFile</key>
+\t<string>icon</string>
 \t<key>CFBundlePackageType</key>
 \t<string>APPL</string>
 \t<key>CFBundleInfoDictionaryVersion</key>
@@ -178,10 +235,10 @@ const infoPlist = `<?xml version="1.0" encoding="UTF-8"?>
  */
 function launcherScript(appExe) {
   return `#!/bin/sh
-# Steam's macOS launch of Ultima V: runs the Ultima V app, written by it when Steam was set up.
+# Steam's macOS launch of ${GAME}: runs the ${GAME} app, written by it when Steam was set up.
 APP=${shellQuote(appExe)}
 if [ ! -x "$APP" ]; then
-  echo "Ultima V's engine app is not at $APP: reinstall it, or remove Steam setup" >&2
+  echo "${GAME}'s engine app is not at $APP: reinstall it, or remove Steam setup" >&2
   exit 1
 fi
 exec "$APP" "$@"
@@ -193,6 +250,15 @@ const readOr = (fs, path, fallback) => {
     return fs.readFileSync(path, 'utf8');
   } catch {
     return fallback;
+  }
+};
+
+/** A file's bytes, or null if it cannot be read. */
+const readBytes = (fs, path) => {
+  try {
+    return fs.readFileSync(path);
+  } catch {
+    return null;
   }
 };
 
@@ -216,11 +282,11 @@ const readNote = (fs, noteFile) => {
 const cacheFile = (steamRoot) => join(steamRoot, 'appcache', 'appinfo.vdf');
 
 /**
- * Ultima V's entry in the cache, and that entry with our launch added, or null when the account has not got the game
- * (or Steam has not cached anything yet) or the entry is not one macPatch knows how to edit. A cache that cannot be
- * read or makes no sense is an error, said as it is.
+ * Ultima V's entry in the cache, and that entry as `patch` makes it (our launch added, by default), or null when the
+ * account has not got the game (or Steam has not cached anything yet) or the entry is not one the patch knows how to
+ * edit. A cache that cannot be read or makes no sense is an error, said as it is.
  */
-function ultimaEntry(fs, steamRoot) {
+function ultimaEntry(fs, steamRoot, patch = (kv) => macPatch(kv, LAUNCHER)) {
   let bytes;
   try {
     bytes = fs.readFileSync(cacheFile(steamRoot));
@@ -232,7 +298,7 @@ function ultimaEntry(fs, steamRoot) {
   const entry = appEntry(info, Number(APP_ID));
   if (!entry) return null;
   try {
-    return { info, entry, patch: macPatch(entry.kv, LAUNCHER) };
+    return { info, entry, patch: patch(entry.kv) };
   } catch {
     return null;
   }
@@ -259,6 +325,16 @@ function placeLauncher(fs, steamRoot, appExe) {
   const app = join(folder, LAUNCHER);
   writeIfChanged(fs, join(app, 'Contents', 'Info.plist'), infoPlist);
   writeIfChanged(fs, join(app, 'Contents', 'MacOS', LAUNCHER_EXE), launcherScript(appExe), 0o755);
+  // The app's own icon: macOS shows the launcher's, the app Steam started, in the Dock while the game plays.
+  const icon = readBytes(fs, join(dirname(dirname(appExe)), 'Resources', 'icon.icns'));
+  const iconFile = join(app, 'Contents', 'Resources', 'icon.icns');
+  if (icon && !readBytes(fs, iconFile)?.equals(icon)) {
+    fs.mkdirSync(dirname(iconFile), { recursive: true });
+    fs.writeFileSync(iconFile, icon);
+    // The bundle touched, so the Finder and the Dock read its icon again rather than the blank one they cached.
+    const now = new Date();
+    fs.utimesSync(app, now, now);
+  }
   return { app, madeFolder };
 }
 
@@ -279,9 +355,14 @@ function patchCache(fs, steamRoot, keptOriginal, found) {
   };
   fs.mkdirSync(dirname(keptOriginal), { recursive: true });
   fs.writeFileSync(keptOriginal, writeAppinfo(alone, Number(APP_ID), entry.header, entry.kv));
+  writeCache(fs, steamRoot, info, entry.header, patch.kv);
+}
+
+/** The cache with Ultima V's entry as `kv`, written beside itself and renamed into place. */
+function writeCache(fs, steamRoot, info, header, kv) {
   const file = cacheFile(steamRoot);
-  fs.writeFileSync(`${file}.ultima5`, writeAppinfo(info, Number(APP_ID), entry.header, patch.kv));
-  fs.renameSync(`${file}.ultima5`, file);
+  fs.writeFileSync(`${file}.${brand.id}`, writeAppinfo(info, Number(APP_ID), header, kv));
+  fs.renameSync(`${file}.${brand.id}`, file);
 }
 
 /** Steam closed, quitting it if need be; false when it would not go. */
@@ -379,9 +460,7 @@ async function macRestore({ fs, steamRoot, keptOriginal, noteFile, steamRunning,
     if (found && !found.patch.changed) {
       const original = appEntry(readAppinfo(fs.readFileSync(keptOriginal)), Number(APP_ID));
       if (!original) return 'kept-unusable';
-      const file = cacheFile(steamRoot);
-      fs.writeFileSync(`${file}.ultima5`, writeAppinfo(found.info, Number(APP_ID), original.header, original.kv));
-      fs.renameSync(`${file}.ultima5`, file);
+      writeCache(fs, steamRoot, found.info, original.header, original.kv);
     }
     fs.rmSync(keptOriginal, { force: true });
   }
@@ -396,11 +475,209 @@ async function macRestore({ fs, steamRoot, keptOriginal, noteFile, steamRunning,
   return 'done';
 }
 
+// Linux and Windows: the cloud rules (macOS Sync). Steam marks each Cloud save it uploads with the platforms of the
+// game's rule it matched, and EA's rules name Windows alone, so without MacOS added here saves uploaded from this
+// machine never reach a Mac.
+
+/** Ultima V's entry in a Steam folder's cache, and that entry with MacOS in its cloud rules (cloudPatch), as ultimaEntry. */
+const cloudEntry = (fs, root) => ultimaEntry(fs, root, cloudPatch);
+
+/**
+ * How Steam's cloud rules for Ultima V stand in this machine's Steam folders (macOS Sync), only read: 'needed' where a
+ * folder has the game without MacOS in its rules, 'unreadable' where a cache or the game's entry in it would not read
+ * (`why` says what), 'ready' where every folder that has the game has MacOS, 'not-owned' where none has it cached.
+ * `rules` is the game's rules as they read (appinfo.cjs cloudRules), for the report. A folder that lacks MacOS is said
+ * first, as that is the one to fix; one that will not read before one that is fine, as a check that could not look
+ * must not say all is well.
+ */
+function cloudCheck(fs, roots) {
+  let state = 'not-owned';
+  let why = null;
+  let rules = [];
+  const unreadable = (text) => {
+    state = 'unreadable';
+    why ??= text;
+  };
+  for (const root of existingRoots(fs, roots)) {
+    let bytes;
+    try {
+      bytes = fs.readFileSync(cacheFile(root));
+    } catch (e) {
+      if (e && e.code !== 'ENOENT') unreadable(`Steam's cache: ${e.message ?? e}`);
+      continue;
+    }
+    let entry;
+    try {
+      entry = appEntry(readAppinfo(bytes), Number(APP_ID));
+    } catch (e) {
+      unreadable(`Steam's cache: ${e instanceof Error ? e.message : e}`);
+      continue;
+    }
+    if (!entry) continue;
+    try {
+      rules = cloudRules(entry.kv);
+      if (cloudPatch(entry.kv).changed) return { state: 'needed', why: null, rules };
+    } catch (e) {
+      unreadable(`${GAME}'s entry: ${e instanceof Error ? e.message : e}`);
+      continue;
+    }
+    if (state === 'not-owned') state = 'ready';
+  }
+  return { state, why, rules };
+}
+
+/**
+ * Where Linux's Steam folders stand: 'needed' where one has Ultima V without MacOS in its cloud rules, 'ready' where
+ * every one that has it has MacOS, null where none has it (or none will read). Only reads.
+ */
+function linuxCloud(fs, roots) {
+  const { state } = cloudCheck(fs, roots);
+  return state === 'needed' || state === 'ready' ? state : null;
+}
+
+/** The mark Steam gives a file uploaded for a Mac (ERemoteStoragePlatform's OSX). */
+const FOR_MAC = 2;
+
+/**
+ * The saves Steam last synced from or to this Steam folder marked for Windows alone, each changed so that Steam
+ * uploads it again, marked as the rule now says: a line end added (or taken off one that ends with one), which neither
+ * the JSON nor the base64 a save is kept as minds. Only a file as Steam last synced it (its hash the one in Steam's
+ * remotecache.vdf) is changed: one changed since is uploaded anyway. Gives how many were.
+ */
+function remarkSaves(fs, root) {
+  const read = (p) => readOr(fs, p, null);
+  const game = findGame([root], read, (p) => fs.existsSync(p));
+  if (!game || !('folder' in game)) return 0;
+  let accounts;
+  try {
+    accounts = fs.readdirSync(join(root, 'userdata'));
+  } catch {
+    return 0;
+  }
+  let changed = 0;
+  for (const account of accounts) {
+    const text = read(join(root, 'userdata', account, APP_ID, 'remotecache.vdf'));
+    const files = text === null ? null : parseVdf(text)?.[APP_ID];
+    if (!files || typeof files !== 'object') continue;
+    for (const [name, file] of Object.entries(files)) {
+      if (!name.startsWith(SAVES) || name.split('/').includes('..') || !file || typeof file !== 'object') continue;
+      if (file.root !== '1' || (Number(file.platformstosync2) & FOR_MAC) !== 0) continue;
+      const path = join(game.folder, ...name.split('/'));
+      let bytes;
+      try {
+        bytes = fs.readFileSync(path);
+      } catch {
+        continue;
+      }
+      if (createHash('sha1').update(bytes).digest('hex') !== String(file.sha).toLowerCase()) continue;
+      const kept = bytes.toString('utf8');
+      fs.writeFileSync(path, kept.endsWith('\n') ? kept.slice(0, -1) : `${kept}\n`);
+      changed++;
+    }
+  }
+  return changed;
+}
+
+/**
+ * How many of `account`'s saves in Steam Cloud Steam marked for Windows alone, so that a Mac never downloads them, from
+ * the record this machine's Steam keeps of the cloud (remotecache.vdf) - the check that looks at what Steam did rather
+ * than at its settings (macOS Sync). `mac`: on a Mac, every such save, none of which reaches it. Elsewhere, only those
+ * still as Steam last synced them here: one changed since (re-marked by resendSaves, or played since) goes up again
+ * with the rules' marks. Null where Steam keeps no record for the account here.
+ */
+function stuckSaves(fs, roots, account, mac) {
+  if (!account) return null;
+  const read = (p) => readOr(fs, p, null);
+  for (const root of existingRoots(fs, roots)) {
+    const text = read(join(root, 'userdata', account, APP_ID, 'remotecache.vdf'));
+    const files = text === null ? null : parseVdf(text)?.[APP_ID];
+    if (!files || typeof files !== 'object') continue;
+    const game = mac ? null : findGame([root], read, (p) => fs.existsSync(p));
+    let stuck = 0;
+    for (const [name, file] of Object.entries(files)) {
+      if (!name.startsWith(`${SAVES}${account}/`) || name.split('/').includes('..') || !file || typeof file !== 'object') continue;
+      if ((Number(file.platformstosync2) & FOR_MAC) !== 0) continue;
+      if (!mac) {
+        if (!game || !('folder' in game)) continue;
+        let bytes;
+        try {
+          bytes = fs.readFileSync(join(game.folder, ...name.split('/')));
+        } catch {
+          continue;
+        }
+        if (createHash('sha1').update(bytes).digest('hex') !== String(file.sha).toLowerCase()) continue;
+      }
+      stuck++;
+    }
+    return stuck;
+  }
+  return null;
+}
+
+/**
+ * The saves Steam last synced here marked for Windows alone, re-marked in every Steam folder (remarkSaves) so that
+ * Steam uploads them again with the rules' marks: the fix where the rules already have MacOS, which needs no Steam
+ * closed (the files are only the game's own). Gives how many were.
+ */
+function resendSaves(fs, roots) {
+  let changed = 0;
+  for (const root of existingRoots(fs, roots)) changed += remarkSaves(fs, root);
+  return changed;
+}
+
+/** MacOS added to the cloud rules of each Steam folder whose cache has not got it, and its saves re-marked. Steam closed. */
+function patchLinuxCloud(fs, roots) {
+  for (const root of existingRoots(fs, roots)) {
+    let found;
+    try {
+      found = cloudEntry(fs, root);
+    } catch {
+      continue;
+    }
+    if (!found || !found.patch.changed) continue;
+    writeCache(fs, root, found.info, found.entry.header, found.patch.kv);
+    remarkSaves(fs, root);
+  }
+}
+
+/**
+ * Steam's cloud rules given MacOS where a cache has not got it (Linux, and Windows), with Steam closed: quit first,
+ * and started again after ('restarted') if it was running; 'fixed' where it was closed already. 'done' where there was
+ * nothing to do, 'not-owned' where no Steam folder has the game.
+ */
+async function linuxCloudSetup({ fs, roots, steamRunning, quitSteam, openSteam }) {
+  const state = linuxCloud(fs, roots);
+  if (state === null) return 'not-owned';
+  if (state === 'ready') return 'done';
+  const wasRunning = steamRunning();
+  if (!(await steamClosed(steamRunning, quitSteam))) return 'steam-running';
+  patchLinuxCloud(fs, roots);
+  if (!wasRunning) return 'fixed';
+  openSteam();
+  return 'restarted';
+}
+
+/** At a start outside Steam: MacOS put back in the cloud rules where Steam has replaced the entry, if Steam is closed. */
+function linuxCloudReapply({ fs, roots, steamRunning }) {
+  const state = linuxCloud(fs, roots);
+  if (state !== 'needed') return state ?? 'not-owned';
+  if (steamRunning()) return 'steam-running';
+  patchLinuxCloud(fs, roots);
+  return 'ready';
+}
+
 module.exports = {
+  cloudCheck,
+  stuckSaves,
+  resendSaves,
+  linuxCloud,
+  linuxCloudSetup,
+  linuxCloudReapply,
   FLATPAK_ID,
   OVERRIDE,
   launchLine,
   installCompatTool,
+  refreshCompatTool,
   hasCompatTool,
   removeCompatTool,
   macSetup,

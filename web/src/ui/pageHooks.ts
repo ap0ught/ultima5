@@ -7,28 +7,28 @@
  * shown. And the controllers: a gamepad, and the touch pad on a touch.
  */
 
+import { storageKey } from '../brand.ts';
 import { INPUT_PACES } from './holds.ts';
-import type { Game } from '../game/game.ts';
+import type { GameCore } from '../game/gameCore.ts';
+import { engineCharacterImage } from '../game/characterCard.ts';
+import { asPad } from '../game/input.ts';
 import { LOST_FOCUS, Pad } from '../game/io.ts';
 import { effectsOf, saveOptions, soundtrackOf, type Options } from '../game/settings.ts';
-import { avatarName, fromBase64, parseSave } from '../game/storage.ts';
-import { Save } from '../game/save.ts';
-import { partyFigures } from '../game/world.ts';
 import { clearInstalled } from '../install/store.ts';
 import { reportArgs, steamLaunch, steamNative } from '../install/sources.ts';
 import { cloudSaves } from '../game/keyStore.ts';
 import { GamepadInput } from './gamepad.ts';
+import { InTwos } from './inTwos.ts';
+import { fieldView, nameBoxStyle, type NameBoxStyle } from './nameBox.ts';
 import type { CapacitorLike } from './platform.ts';
-import { mapKey, showMap } from './mapView.ts';
 import { menuUp } from './pageMenu.ts';
 import { ScanlineOverlay } from './scanlines.ts';
-import { addressedAsLady, validAppearance } from '../game/appearance.ts';
 import type { Screen } from './screen.ts';
 import type { PcSound } from './sound.ts';
 import { fullScreen } from './fullScreen.ts';
 import { TouchPad } from './touch.ts';
 
-const PAD_KEY = 'ultima5.touchpad';
+const PAD_KEY = storageKey('touchpad');
 
 function remember(key: string, value: string): void {
   try {
@@ -52,34 +52,99 @@ function recall(key: string): string | null {
  */
 let pageBox: ((code: number) => void) | null = null;
 
+/** The name box's own rules, put on the page once: its buttons lit as the game's menus light their bar, and its text. */
+function nameBoxRules(): void {
+  if (document.getElementById('name-box-rules')) return;
+  const rules = document.createElement('style');
+  rules.id = 'name-box-rules';
+  rules.textContent =
+    '.name-box button:hover,.name-box button:focus-visible{background:#fff;color:#000;outline:none}' +
+    '.name-box input::selection{background:transparent;color:transparent}' +
+    '@keyframes name-box-blink{50%{opacity:0}}';
+  document.head.appendChild(rules);
+}
+
 /**
  * A line of text from the device's own keyboard: a box high on the page, so a phone's keyboard coming up from the
  * bottom leaves it in sight - its field focused, which is what brings that keyboard up. Enter or OK takes it, Escape
- * or Cancel puts it by (null). The game's font has only the plain letters: anything else is left out.
+ * or Cancel puts it by (null). The game's font has only the plain letters: anything else is left out. Dressed as the
+ * title's dialogs (nameBox.ts `st`): the lettering chosen, at the game's size, in their blue frame.
  */
-function textBox(title: string, value: string, max: number): Promise<string | null> {
+function textBox(title: string, value: string, max: number, st: NameBoxStyle, spin: string[]): Promise<string | null> {
   return new Promise((resolve) => {
+    nameBoxRules();
+    const f = st.frame;
+    const font = `${st.weight} ${st.size}px ${st.family}`;
     const back = document.createElement('div');
-    back.style.cssText = 'position:fixed;inset:0;z-index:30;background:rgba(0,0,0,0.6);font:18px monospace;color:#fff;';
+    back.className = 'name-box';
+    back.style.cssText = `position:fixed;inset:0;z-index:30;background:rgba(0,0,0,0.6);font:${font};color:#fff;`;
     const box = document.createElement('form');
+    // The title's frame: the band, a line of its light along its top and left and of its shade at its foot and right,
+    // its corners rounded, the line inside it.
+    const p = st.pixel;
     box.style.cssText =
-      'position:absolute;left:50%;top:max(12px,6vh);transform:translateX(-50%);background:#000;border:3px solid #b5693a;' +
-      'border-radius:6px;padding:14px 16px;width:min(90vw,24em);box-sizing:border-box;';
+      `position:absolute;left:50%;top:max(12px,6vh);transform:translateX(-50%);background:#000;` +
+      `border:${st.band}px solid ${f.base};border-radius:${st.band}px;` +
+      `box-shadow:${-p}px ${-p}px 0 0 ${f.light},${p}px ${p}px 0 0 ${f.shade},inset 0 0 0 ${p}px ${f.rim};` +
+      `padding:${st.cell}px;width:min(94vw,${36 * st.cell}px);box-sizing:border-box;`;
     const label = document.createElement('label');
     label.textContent = title;
-    label.style.cssText = 'display:block;margin-bottom:10px;';
+    label.style.cssText = `display:block;margin-bottom:${st.cell / 2}px;line-height:1.4;`;
+    // The page's own field takes the typing (a phone's keyboard, a paste), its letters, selection and cursor hid; over
+    // it the game's line is drawn (nameBox.ts fieldView): the letters, the selection lit from a little above them, and
+    // the game's turning cursor after the name, or the page's line of one within it.
+    const field = document.createElement('div');
+    field.style.cssText = `position:relative;margin-top:${st.cell / 2}px;`;
     const input = document.createElement('input');
     Object.assign(input, { type: 'text', value, maxLength: max, autocomplete: 'off', spellcheck: false });
     input.setAttribute('autocapitalize', 'words');
     input.setAttribute('enterkeyhint', 'done');
+    const line = `font:${font};padding:${st.cell / 4}px 0;line-height:${st.cell}px;`;
     input.style.cssText =
-      'width:100%;box-sizing:border-box;font:22px monospace;padding:6px;background:#111;color:#fff;border:1px solid #888;';
-    label.appendChild(input);
+      `display:block;width:100%;box-sizing:border-box;${line}background:#000;color:transparent;caret-color:transparent;` +
+      'border:none;outline:none;';
+    const shown = document.createElement('div');
+    shown.setAttribute('aria-hidden', 'true');
+    shown.style.cssText = `position:absolute;inset:0;${line}white-space:pre;overflow:hidden;pointer-events:none;color:#fff;`;
+    field.append(input, shown);
+    label.appendChild(field);
     box.appendChild(label);
+    let turn = 0;
+    const draw = (): void => {
+      const v = fieldView(input.value, input.selectionStart ?? 0, input.selectionEnd ?? 0, document.activeElement === input);
+      shown.replaceChildren();
+      shown.append(v.before);
+      if (v.selected) {
+        const lit = document.createElement('span');
+        lit.textContent = v.selected;
+        lit.style.cssText = `background:#fff;color:#000;padding-top:${st.rise}px;`;
+        shown.append(lit);
+      }
+      const at = document.createElement('span');
+      if (v.spinner && spin.length) {
+        at.style.cssText =
+          `display:inline-block;width:${st.cell}px;height:${st.cell}px;vertical-align:middle;` +
+          `background:url(${spin[turn % spin.length]}) center/contain no-repeat;image-rendering:pixelated;`;
+      } else if (v.caret) {
+        at.style.cssText =
+          `border-left:${Math.max(1, st.pixel / 2)}px solid #fff;margin-right:-${Math.max(1, st.pixel / 2)}px;` +
+          'animation:name-box-blink 1s steps(1) infinite;';
+      }
+      shown.append(at, v.after);
+    };
+    // The game's cursor turns about nine times a second, as at its own prompts; the field is drawn again each time too,
+    // and at once on any change.
+    const turning = setInterval(() => {
+      turn++;
+      draw();
+    }, 110);
+    for (const e of ['input', 'keydown', 'keyup', 'mouseup', 'select', 'focus', 'blur'])
+      input.addEventListener(e, () => requestAnimationFrame(draw));
     const row = document.createElement('div');
-    row.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;margin-top:12px;';
+    row.style.cssText = `display:flex;gap:${st.cell}px;justify-content:flex-end;margin-top:${st.cell}px;`;
     const done = (text: string | null): void => {
       pageBox = null;
+      clearInterval(turning);
       back.remove();
       resolve(text === null ? null : text.replace(/[^\x20-\x7e]/g, '').slice(0, max));
     };
@@ -94,7 +159,7 @@ function textBox(title: string, value: string, max: number): Promise<string | nu
       const b = document.createElement('button');
       b.type = submit ? 'submit' : 'button';
       b.textContent = name;
-      b.style.cssText = 'font:18px monospace;padding:6px 14px;background:#222;color:#fff;border:1px solid #888;';
+      b.style.cssText = `font:${font};padding:${st.cell / 4}px ${st.cell / 2}px;background:#000;color:#fff;border:none;cursor:pointer;`;
       if (!submit) b.onclick = () => done(null);
       row.appendChild(b);
     }
@@ -110,6 +175,7 @@ function textBox(title: string, value: string, max: number): Promise<string | nu
     document.body.appendChild(back);
     input.focus();
     input.select();
+    draw();
   });
 }
 
@@ -228,130 +294,6 @@ async function saveFile(contents: string | Blob, name: string): Promise<string> 
   return actualName;
 }
 
-function pngCrc(bytes: Uint8Array): number {
-  let crc = 0xffffffff;
-  for (const byte of bytes) {
-    crc ^= byte;
-    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
-
-/** Add an uncompressed UTF-8 iTXt chunk after IHDR so the PNG remains a normal viewable image. */
-async function pngWithSave(pngUrl: string, text: string): Promise<Blob> {
-  const source = new Uint8Array(await (await fetch(pngUrl)).arrayBuffer());
-  const encoder = new TextEncoder();
-  const keyword = encoder.encode('Ultima5Save');
-  const payload = new Uint8Array(keyword.length + 5 + encoder.encode(text).length);
-  payload.set(keyword, 0);
-  payload[keyword.length] = 0; // keyword terminator
-  payload[keyword.length + 1] = 0; // uncompressed
-  payload[keyword.length + 2] = 0; // compression method
-  payload[keyword.length + 3] = 0; // language tag terminator
-  payload[keyword.length + 4] = 0; // translated keyword terminator
-  payload.set(encoder.encode(text), keyword.length + 5);
-  const type = encoder.encode('iTXt');
-  const chunk = new Uint8Array(12 + payload.length);
-  new DataView(chunk.buffer).setUint32(0, payload.length);
-  chunk.set(type, 4);
-  chunk.set(payload, 8);
-  new DataView(chunk.buffer).setUint32(8 + payload.length, pngCrc(new Uint8Array(chunk.buffer, 4, 4 + payload.length)));
-  // PNG signature (8) + IHDR (4 length, 4 type, 13 data, 4 CRC).
-  const out = new Uint8Array(source.length + chunk.length);
-  out.set(source.subarray(0, 33), 0);
-  out.set(chunk, 33);
-  out.set(source.subarray(33), 33 + chunk.length);
-  return new Blob([out], { type: 'image/png' });
-}
-
-/** Render the active party with the engine's StandardArt figures into a portable PNG. */
-async function engineCharacterImage(g: Game, screen: Screen, text: string): Promise<Blob> {
-  const art = screen.characterArt;
-  if (!art) throw new Error('Character image export requires the game character art to be loaded');
-  const save = parseSave(text);
-  const label = avatarName(save) || 'The nameless';
-  const imageGame = Object.create(g) as Game;
-  imageGame.s = new Save(fromBase64(save.save));
-  imageGame.appearance = validAppearance(save.appearance);
-  imageGame.companionLooks = new Map(Object.entries(save.companions ?? {}));
-  const classNames: Record<string, string> = {
-    A: 'Avatar',
-    M: 'Mage',
-    B: 'Bard',
-    F: 'Fighter',
-    D: 'Druid',
-    T: 'Tinker',
-    P: 'Paladin',
-    R: 'Ranger',
-    S: 'Shepherd',
-  };
-  const members = partyFigures(imageGame, true);
-  const saveMembers = imageGame.s.members.slice(0, imageGame.s.partySize);
-  const memberNames = saveMembers.map((member, i) => member.name?.trim() || (i === 0 ? label : 'Unnamed'));
-  const card = document.createElement('canvas');
-  card.width = 800;
-  card.height = 600;
-  const ctx = card.getContext('2d') as CanvasRenderingContext2D;
-  ctx.fillStyle = '#171522';
-  ctx.fillRect(0, 0, card.width, card.height);
-  ctx.strokeStyle = '#d7b56d';
-  ctx.lineWidth = 6;
-  ctx.strokeRect(18, 18, card.width - 36, card.height - 36);
-  ctx.fillStyle = '#f4d99b';
-  ctx.font = 'bold 42px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText(label, 400, 72);
-  ctx.fillStyle = '#c8bfd8';
-  ctx.font = '24px sans-serif';
-  ctx.fillText(`${members.length} party members`, 400, 108);
-  ctx.imageSmoothingEnabled = false;
-  const cell = document.createElement('canvas');
-  const pixelsSide = Math.sqrt(art.figure(0).length);
-  cell.width = pixelsSide;
-  cell.height = pixelsSide;
-  const cellCtx = cell.getContext('2d') as CanvasRenderingContext2D;
-  const columns = members.length <= 3 ? Math.max(1, members.length) : members.length === 4 ? 2 : 3;
-  const rows = Math.ceil(members.length / columns);
-  const columnWidth = card.width / columns;
-  const rowTop = (row: number): number => (rows === 1 ? 170 : 130 + row * 200);
-  const fitCentered = (value: string, center: number, y: number, maxWidth: number, font: string): void => {
-    ctx.font = font;
-    let size = Number(font.match(/\d+/)?.[0] ?? 14);
-    while (ctx.measureText(value).width > maxWidth && size > 10) {
-      size--;
-      ctx.font = `${size}px sans-serif`;
-    }
-    ctx.fillText(value, center, y);
-  };
-  try {
-    g.draw.avatar?.(imageGame.appearance, addressedAsLady(imageGame));
-    members.forEach((member, i) => {
-      screen.draw.dressAs?.(member.dress ?? null);
-      const pixels = art.figure(member.tile);
-      screen.draw.dressAs?.(null);
-      cellCtx.putImageData(new ImageData(new Uint8ClampedArray(pixels.buffer as ArrayBuffer), pixelsSide, pixelsSide), 0, 0);
-      const column = i % columns;
-      const row = Math.floor(i / columns);
-      const center = (column + 0.5) * columnWidth;
-      const y = rowTop(row);
-      ctx.drawImage(cell, center - 64, y, 128, 128);
-      ctx.fillStyle = '#c8bfd8';
-      fitCentered(memberNames[i] ?? `Member ${i + 1}`, center, y + 154, columnWidth - 20, '18px sans-serif');
-      const saveMember = saveMembers[i];
-      const cls = classNames[String.fromCharCode(saveMember?.cls ?? 0)] ?? 'Unknown';
-      ctx.fillStyle = '#d7b56d';
-      fitCentered(`${cls} · Level ${saveMember?.level ?? '?'}`, center, y + 174, columnWidth - 20, '14px sans-serif');
-    });
-    const savedAt = new Date(save.written).toLocaleString();
-    ctx.fillText(`Saved ${savedAt}`, 400, 560);
-    const png = card.toDataURL('image/png');
-    return pngWithSave(png, text);
-  } finally {
-    screen.draw.dressAs?.(null);
-    g.draw.avatar?.(g.appearance, addressedAsLady(g));
-  }
-}
-
 /** The Android app's GameFolder plugin, its half for Export (mobile/.../GameFolderPlugin.java saveFile). */
 interface GameFile {
   saveFile(o: { text: string; name: string }): Promise<{ name: string } | { cancelled: true }>;
@@ -375,7 +317,16 @@ export function androidSave(capacitor: unknown): ((text: string, name: string) =
 /** How long after the last press Battery saver lets the map rest. */
 export const BATTERY_SAVER_REST_MS = 60_000;
 
-export function installPageHooks(g: Game, screen: Screen, canvas: HTMLCanvasElement, tiles: Uint8Array, sound: PcSound): void {
+/**
+ * A game's maps over the screen (Ultima V's: ui/mapView.ts), where it has them: shown when asked for (hooks.showMap),
+ * and given the controller's and touch pad's keys while up (`key` answers whether it took the key).
+ */
+export interface PageMap {
+  show(underworld: boolean, focus?: string): Promise<void>;
+  key(code: number): boolean;
+}
+
+export function installPageHooks(g: GameCore, screen: Screen, canvas: HTMLCanvasElement, sound: PcSound, map?: PageMap): void {
   const native = Boolean((window as { Capacitor?: CapacitorLike }).Capacitor?.isNativePlatform?.());
   const desktopFiles = (window as {
     u5native?: { importFiles?: { list: () => Promise<string[]>; read: (name: string) => Promise<string | null> } };
@@ -427,12 +378,17 @@ export function installPageHooks(g: Game, screen: Screen, canvas: HTMLCanvasElem
     sound.setEffects(effectsOf(o.soundChoice), o.effectsLevel);
     sound.setMusicVoice(soundtrackOf(o.soundChoice));
     sound.setMusic(o.musicLevel);
-    screen.setTileArt(o.tileSet, o.tileSet === 'standard' ? o.tiles : o.pcTiles, o.outlines);
-    g.draw.avatar?.(g.appearance, addressedAsLady(g));
+    screen.setFont(o.font);
+    screen.setTileArt(o.tileSet, o.tiles);
+    g.draw.avatar?.(g.appearance, g.play.avatarLady?.() ?? false);
     g.viewDirty = 1;
   };
-  // A tile set made after it was chosen (the first time it is): the map drawn again in it.
-  screen.onTilesReady = () => void (g.viewDirty = 1);
+  // A tile set made after it was chosen (the first time it is): the map drawn again in it - the small one beside the
+  // dungeon's view at once, a menu up over it or not.
+  screen.onTilesReady = () => {
+    g.viewDirty = 1;
+    g.play.settingChanged?.();
+  };
   apply(g.options);
   // A press on a gamepad or the touch pad is a controller's: the game is put in controller mode if it was not,
   // since the letter commands would ignore every button (the ultima3 port's).
@@ -444,17 +400,19 @@ export function installPageHooks(g: Game, screen: Screen, canvas: HTMLCanvasElem
     }
   };
   window.addEventListener('keydown', () => (g.lastSource = 'keyboard'), true);
-  // Held, a key that stands for a button does not repeat into a second press (and a second turn); the d-pad's do.
+  // Held, a key that stands for a button does not repeat into a second press (and a second turn); the d-pad's do. The
+  // keys that are B (Space, X, B) pass again where B held does (GameCore.passRepeats): asked at each repeat.
   screen.dropRepeat = (k) =>
     g.options.input === 'controller' &&
-    (k === 0x0d || k === 0x1b || k === 0x20 || 'ZXBCVYQE/.'.includes(String.fromCharCode(k).toUpperCase()));
+    (k === 0x0d || k === 0x1b || k === 0x20 || 'ZXBCVYQE/.'.includes(String.fromCharCode(k).toUpperCase())) &&
+    !(asPad(g, k) === Pad.B && g.passRepeats);
   const send = (code: number, held = false): void => {
     // The crash box (ui/crash.ts), over everything, reads the gamepad itself: nothing beneath it is answered.
     if (menuUp()) return;
     // While a box of the page's own is up, it is the controller's to answer.
     if (pageBox) return pageBox(code);
     // While the map is showing, the controller and touch pad drive it (zoom, move, close).
-    if (mapKey(code)) return;
+    if (map?.key(code)) return;
     screen.push(code, true, held);
   };
   const gamepad = new GamepadInput(
@@ -465,8 +423,19 @@ export function installPageHooks(g: Game, screen: Screen, canvas: HTMLCanvasElem
     },
     () => g.options.batterySaver,
     screen.holds,
+    // Two neighbouring ways held go in turn where the game says (GameCore.pairsWays: Ultima V's world map, issue #40).
+    () => g.pairsWays,
+    // B held passes again where the game says (GameCore.passRepeats: Ultima V's command prompt, outside a fight).
+    () => g.passRepeats,
   );
   wakeInput = () => gamepad.wake();
+  // Two ways held go two at a time - turn, then sail - where the game says (GameCore.sailsInTwos: a ship, issue #40).
+  // W, A, S and D read as the ways they are in Controller input (input.ts asPad), before the rule.
+  screen.inTwos = new InTwos(
+    () => g.sailsInTwos,
+    () => screen.holds.pace,
+    (k) => asPad(g, k),
+  );
   const touch = new TouchPad({
     send,
     holds: screen.holds,
@@ -517,11 +486,12 @@ export function installPageHooks(g: Game, screen: Screen, canvas: HTMLCanvasElem
       await clearInstalled();
       location.reload();
     },
-    async showMap(underworld, focus) {
-      await showMap(g, tiles, underworld, () => screen.flushKeys(), screen.standardArt, focus);
-    },
+    ...(map ? { showMap: (underworld: boolean, focus?: string) => map.show(underworld, focus) } : {}),
     async askText(title, value, max) {
-      const text = await textBox(title, value, max);
+      // The game's text size on the screen: a cell is the fortieth of the picture's width.
+      const cell = screen.canvas.getBoundingClientRect().width / 40 || 16;
+      const st = nameBoxStyle(g.options.font, g.options.tileSet, cell);
+      const text = await textBox(title, value, max, st, screen.cursorFrames(st.cell * devicePixelRatio));
       screen.flushKeys();
       return text;
     },
@@ -532,17 +502,20 @@ export function installPageHooks(g: Game, screen: Screen, canvas: HTMLCanvasElem
             status: () => steam.status(),
             launched: () => steamLaunch().steam,
             options() {
-              const { playLine, compatTool, macPlay, cloud, account } = steam.options();
+              const { playLine, compatTool, macPlay, macSync, cloud, account, cloudDefault } = steam.options();
               return {
                 playLine,
                 compatTool,
                 macPlay,
+                macSync: macSync !== false,
                 cloud: account !== null && cloud[account] === true,
                 cloudAny: Object.values(cloud).some((on) => on),
+                cloudOffered: steamLaunch().steam && account !== null && !(account in cloud) && cloudDefault === true,
               };
             },
             setOption: (name, on) => steam.setOption(name, on),
             lineState: () => steam.lineState(),
+            fixCloud: () => steam.fixCloud(),
             async copyLine() {
               const line = await steam.launchLine();
               if (line === null) return false;

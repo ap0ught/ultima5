@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runtimeCaching } from './tools/serviceWorker.ts';
 import basicSsl from '@vitejs/plugin-basic-ssl';
 import { defineConfig, type Plugin } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
@@ -115,7 +116,7 @@ export default defineConfig(({ mode }) => ({
         // (runtimeCaching below). The XMI files are only the render's source (tools/music). The effects are: the three
         // suites (some 5 MB, tools/sfx/render.ts) are fetched with the page, so an effect never waits on the network and
         // changing the Sound never needs it.
-        globPatterns: ['**/*.{js,css,html,png,gif,jpg,svg,wav,json,webmanifest,ttf}', 'sfx/*.ogg'],
+        globPatterns: ['**/*.{js,css,html,png,gif,jpg,svg,wav,json,webmanifest,ttf,otf}', 'sfx/*.ogg'],
         maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
         globIgnores: [
           // A shared link's picture (index.html og:image), for the sites that show it, not the game.
@@ -127,8 +128,10 @@ export default defineConfig(({ mode }) => ({
           'sounds.html',
           'pictures.html',
           'dungeon.html',
+          'frames.html',
           'mapcells.html',
           'runes.html',
+          'controllers.html',
           'debug.html',
           'assets/tiles-*.js',
           'assets/deltas-*.js',
@@ -139,24 +142,14 @@ export default defineConfig(({ mode }) => ({
           'assets/dungeon-*.js',
           'assets/mapcells-*.js',
           'assets/runes-*.js',
+          'assets/controllers-*.js',
           'assets/debug-*.js',
         ],
-        runtimeCaching: [
-          {
-            // A file is named for what it holds (BRITLAND.3fa9c01d.ogg: tools/music/render.ts), so a tune rendered again
-            // is a new URL and never the old one kept; the old entries age out.
-            urlPattern: /\/music\/[a-z]+\/[A-Z0-9]+\.[0-9a-f]{8}\.ogg$/,
-            handler: 'CacheFirst',
-            options: {
-              cacheName: 'music',
-              expiration: { maxEntries: 160, maxAgeSeconds: 90 * 24 * 60 * 60 },
-              rangeRequests: true,
-            },
-          },
-        ],
+        // The music, a tune at a time, in caches named for the game (tools/serviceWorker.ts).
+        runtimeCaching: runtimeCaching(),
         navigateFallbackDenylist: [
           /\/flatpak\//,
-          /\/(tiles|deltas|grass|appearance|sounds|pictures|dungeon|mapcells|runes|debug)\.html(\?|$)/,
+          /\/(tiles|deltas|grass|appearance|sounds|pictures|dungeon|frames|mapcells|runes|controllers|debug)\.html(\?|$)/,
         ],
       },
     }),
@@ -165,7 +158,7 @@ export default defineConfig(({ mode }) => ({
   server: { port: 5173, host: true },
   build: {
     target: 'es2022',
-    // The game, and the test pages (tiles, deltas, grass, appearance, sounds, pictures, dungeon, mapcells, runes) and their index (debug), which nothing links to.
+    // The game, and the test pages (tiles, deltas, grass, appearance, sounds, pictures, dungeon, frames, mapcells, runes, controllers) and their index (debug), which nothing links to.
     rollupOptions: {
       input: {
         main: fileURLToPath(new URL('index.html', import.meta.url)),
@@ -176,8 +169,10 @@ export default defineConfig(({ mode }) => ({
         sounds: fileURLToPath(new URL('sounds.html', import.meta.url)),
         pictures: fileURLToPath(new URL('pictures.html', import.meta.url)),
         dungeon: fileURLToPath(new URL('dungeon.html', import.meta.url)),
+        frames: fileURLToPath(new URL('frames.html', import.meta.url)),
         mapcells: fileURLToPath(new URL('mapcells.html', import.meta.url)),
         runes: fileURLToPath(new URL('runes.html', import.meta.url)),
+        controllers: fileURLToPath(new URL('controllers.html', import.meta.url)),
         debug: fileURLToPath(new URL('debug.html', import.meta.url)),
       },
     },

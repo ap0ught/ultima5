@@ -3,12 +3,15 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CHARACTERS_KEY, characterIds, chooseCharacter, listText } from '../src/game/characters.ts';
 import type { Game, SteamChoices, SteamHook, SteamStatus } from '../src/game/game.ts';
+import type { SyncState } from '../src/install/sources.ts';
 import { Intro } from '../src/game/intro.ts';
 import { K, Pad } from '../src/game/io.ts';
 import { cloudSaves, kept, useStore } from '../src/game/keyStore.ts';
 import { settingLines } from '../src/game/menu.ts';
+import { cloudByDefault } from '../src/game/cloudSwitch.ts';
 import { APPIMAGE_PAGE, ISSUES, steamMenu } from '../src/game/steamMenu.ts';
-import { localSave, saveKeys, serialize, type SaveData } from '../src/game/storage.ts';
+import { localSave, saveKeys } from '../src/game/storage.ts';
+import { serialize, type SaveData } from '../src/game/ultima5Saves.ts';
 import { newGame, type FakePlatform } from './helpers.ts';
 
 /**
@@ -32,7 +35,16 @@ function fake(status: Partial<SteamStatus> = {}, choices: Partial<SteamChoices> 
     line: '"~/ultima5-sp-x86_64.AppImage" %command%',
     ...status,
   };
-  const o: SteamChoices = { playLine: false, compatTool: false, macPlay: false, cloud: false, cloudAny: false, ...choices };
+  const o: SteamChoices = {
+    playLine: false,
+    compatTool: false,
+    macPlay: false,
+    macSync: true,
+    cloud: false,
+    cloudAny: false,
+    cloudOffered: false,
+    ...choices,
+  };
   const calls: string[] = [];
   const own = new Map<string, string>();
   const steam = new Map<string, string>();
@@ -58,6 +70,7 @@ function fake(status: Partial<SteamStatus> = {}, choices: Partial<SteamChoices> 
       return { on, message: `Now ${name} is ${on ? 'on' : 'off'}.`, ...(name === 'playLine' && on && st.line ? { line: st.line } : {}) };
     },
     lineState: async () => (calls.push('lineState'), { state: 'missing', bothLinux: o.playLine && o.compatTool }),
+    fixCloud: async () => (calls.push('fixCloud'), 'Cloud fixed.'),
     copyLine: async () => (calls.push('copyLine'), true),
     copyReport: async () => (calls.push('copyReport'), true),
     open: (url) => void calls.push(`open ${url}`),
@@ -180,10 +193,10 @@ describe('Steam (beta) on the title', () => {
   it('is a line of the title only where the page has a Steam hook', async () => {
     storage();
     const without = newGame();
-    expect((new Intro(without.g) as unknown as { menuKeys(): string }).menuKeys()).not.toContain('T');
+    expect((new Intro(without.g).menuScreen as unknown as { menuKeys(): string }).menuKeys()).not.toContain('T');
     const { g, p } = newGame();
     g.hooks.steam = fake().hook;
-    expect((new Intro(g) as unknown as { menuKeys(): string }).menuKeys()).toBe('JCUARSMT');
+    expect((new Intro(g).menuScreen as unknown as { menuKeys(): string }).menuKeys()).toBe('JCUARSMT');
     // No game saved: the bar on Create New Character; up past Journey Onward (grey) to the last line, Steam (beta).
     p.keys.push(K.Escape, K.Escape, K.Escape, K.Up, Pad.A);
     await expect(new Intro(g).run()).rejects.toThrow('script ran out of keys');
@@ -191,7 +204,21 @@ describe('Steam (beta) on the title', () => {
     expect(g.menuShown?.title).toBe('Steam (beta)');
   });
 
-  it('shows the edition and its version above the menu, in the desktop app and on the web', async () => {
+  it("turns Cloud saves on at the title of an account's first Steam launch, and says so in a box", async () => {
+    storage();
+    const { g, p } = newGame();
+    const f = fake({ launch: true }, { cloudOffered: true });
+    g.hooks.steam = f.hook;
+    // Through the intro to the title, its box closed, then on to a menu that waits for a key (as the edition's test).
+    p.keys.push(K.Escape, K.Escape, K.Escape, K.Escape, K.Up, Pad.A);
+    await expect(new Intro(g).run()).rejects.toThrow('script ran out of keys');
+    expect(sq(p.log)).toContain(sq('Steam Cloud saves is on.'));
+    expect(f.recorded).toEqual([[true, undefined]]);
+  });
+
+  // The row above the menu lies under the flames' bottom lines, which ate any label printed there: the edition's name
+  // and version are in Settings (and the desktop window's title) instead.
+  it('prints no edition label above the menu, in the desktop app or on the web', async () => {
     storage();
     /** What the title printed, up to Manage Saves (up from Create New Character), which waits for a key. */
     const printed = async (version?: string): Promise<string> => {
@@ -201,10 +228,10 @@ describe('Steam (beta) on the title', () => {
       await expect(new Intro(g).run()).rejects.toThrow('script ran out of keys');
       return p.log;
     };
-    expect(await printed('1.1.195')).toContain('Ultima V SP 1.1.195');
-    const web = await printed();
-    expect(web).toContain('Ultima V SP');
-    expect(web).not.toContain('Ultima V SP 1.');
+    for (const log of [await printed('1.1.195'), await printed()]) {
+      expect(log).toContain('Copyright 1988 Lord British');
+      expect(log).not.toContain('Enhanced Edition');
+    }
   });
 
   it('stands Launch From Steam in place of the lines that start a game, where Play from Steam is on outside Steam', () => {
@@ -212,7 +239,7 @@ describe('Steam (beta) on the title', () => {
     const keys = (choices: Partial<SteamChoices>, status: Partial<SteamStatus> = {}): string => {
       const { g } = newGame();
       g.hooks.steam = fake(status, choices).hook;
-      return (new Intro(g) as unknown as { menuKeys(): string }).menuKeys();
+      return (new Intro(g).menuScreen as unknown as { menuKeys(): string }).menuKeys();
     };
     expect(keys({ playLine: true })).toBe('LUARMT');
     expect(keys({ compatTool: true })).toBe('LUARMT');
@@ -248,8 +275,8 @@ describe('Steam (beta) on the title', () => {
 });
 
 describe('the Steam (beta) menu', () => {
-  it('shows the same six lines on every system and in every state, with no paths in its body', async () => {
-    const SIX = ['Back', 'Play from Steam: Off', 'Cloud Saves: Off', 'Copy report', 'Report an issue', 'Paths'];
+  it('shows the same seven lines on every system and in every state, with no paths in its body', async () => {
+    const SIX = ['Back', 'Play from Steam: Off', 'Cloud Saves: Off', 'macOS Sync: On', 'Copy report', 'Report an issue', 'Paths'];
     for (const system of ['linux', 'windows', 'mac'] as const)
       for (const status of [{}, { steam: null, game: 'none' as const }, { launch: true }]) {
         const { g, p } = newGame();
@@ -264,6 +291,7 @@ describe('the Steam (beta) menu', () => {
       'Back',
       'Play from Steam: On',
       'Cloud Saves: On',
+      'macOS Sync: On',
       'Copy report',
       'Report an issue',
       'Paths',
@@ -286,13 +314,13 @@ describe('the Steam (beta) menu', () => {
   it('greys the options that need Steam where it is missing, and where what Steam has could not be read', async () => {
     const { g, p } = newGame();
     g.hooks.steam = fake({ steam: null, game: 'none', where: '', account: false }).hook;
-    expect(choosable((await drive(g, p)).menus[0])).toEqual(['Back', 'Copy report', 'Report an issue', 'Paths']);
+    expect(choosable((await drive(g, p)).menus[0])).toEqual(['Back', 'macOS Sync: On', 'Copy report', 'Report an issue', 'Paths']);
     const unread = newGame();
     const f = fake();
     f.hook.status = () => Promise.reject(new Error('no'));
     unread.g.hooks.steam = f.hook;
     const { menus, said } = await drive(unread.g, unread.p, ['Paths']);
-    expect(choosable(menus[0])).toEqual(['Back', 'Copy report', 'Report an issue', 'Paths']);
+    expect(choosable(menus[0])).toEqual(['Back', 'macOS Sync: On', 'Copy report', 'Report an issue', 'Paths']);
     expect(said).toContain(sq('What Steam has could not be read here.'));
   });
 
@@ -309,10 +337,13 @@ describe('the Steam (beta) menu', () => {
       sq('Steam has no launch line yet: copy it, and paste it into Launch Options.'),
     );
     expect(await notes({ system: 'linux' }, { compatTool: true })).toContain(
-      sq('Compat. tool on: in Steam, choose Ultima V SP under Compatibility.'),
+      sq('Compat. tool on: in Steam, choose Ultima V Enhanced Edition under Compatibility.'),
     );
     const both = await notes({ system: 'linux' }, { playLine: true, compatTool: true }, ['Play from Steam', 'Compat. tool']);
     expect(both).toContain(sq('Unused: the launch line is on too, and Steam runs that.'));
+    // A Linux launch line, kept from an earlier version, is said to fail in Game Mode, at the top and in its menu.
+    const kept = await notes({ system: 'linux' }, { playLine: true }, ['Play from Steam', 'Launch line']);
+    expect(kept).toContain(sq('Fails in Game Mode. Turn it off, clear Launch Options, and use Compat. tool.'));
   });
 
   it("opens Play from Steam's own menu on Windows and Linux, every option off until turned on", async () => {
@@ -324,7 +355,20 @@ describe('the Steam (beta) menu', () => {
     const windows = await lines('windows');
     expect(windows.labels).toEqual(['Back', 'Launch line: Off', 'Copy launch line']);
     expect(choosable(windows)).toEqual(['Back', 'Launch line: Off']);
-    expect((await lines('linux')).labels).toEqual(['Back', 'Launch line: Off', 'Copy launch line', 'Compat. tool: Off']);
+    // On Linux the compatibility tool alone: a launch line puts the engine outside Steam's launch, and Game Mode never
+    // shows its window.
+    expect((await lines('linux')).labels).toEqual(['Back', 'Compat. tool: Off']);
+  });
+
+  it('offers a Linux launch line from an earlier version only to be turned off, with no Copy', async () => {
+    const { g, p } = newGame();
+    const f = fake({ system: 'linux', line: 'x %command%' }, { playLine: true });
+    g.hooks.steam = f.hook;
+    const { shown } = await drive(g, p, ['Play from Steam', 'Launch line: On']);
+    const menus = shown.filter((m) => m.title === 'Play from Steam');
+    expect(menus[0].labels).toEqual(['Back', 'Launch line: On', 'Compat. tool: Off']);
+    expect(f.calls.filter((c) => c !== 'lineState')).toEqual(['playLine off']);
+    expect(menus.at(-1)!.labels).toEqual(['Back', 'Compat. tool: Off']);
   });
 
   it('names each option in full, in a note that fits at the foot', async () => {
@@ -335,10 +379,9 @@ describe('the Steam (beta) menu', () => {
       return (await drive(g, p, script)).said;
     };
     const linux = await notes('linux', {}, ['Play from Steam', 'Compat. tool', 'Back', 'Paths']);
-    expect(linux).toContain(sq("Steam's Play starts this engine: a launch line or a compat. tool."));
-    expect(linux).toContain(sq('Steam starts this engine by a line you paste into Launch Options.'));
-    expect(linux).toContain(sq('Turn the launch line on first.'));
-    expect(linux).toContain(sq('A compatibility tool, Ultima V SP, chosen in Steam.'));
+    expect(linux).toContain(sq("Steam's Play starts this engine, by a compat. tool. Choose to set it up."));
+    expect(linux).not.toContain(sq('Steam starts this engine by a line you paste into Launch Options.'));
+    expect(linux).toContain(sq('A compatibility tool, Ultima V Enhanced Edition, chosen in Steam.'));
     expect(linux).toContain(sq('Start Ultima V from Steam to change this.'));
     expect(linux).toContain(sq('Where the app found Steam, Ultima V and its Steam saves.'));
     expect(await notes('linux', { launch: true })).toContain(sq('Steam Cloud saves: saves made in Steam launches stay with Steam.'));
@@ -372,6 +415,108 @@ describe('the Steam (beta) menu', () => {
     const { shown } = await drive(g, p, ['Play from Steam', 'Compat. tool: Off', 'Compat. tool: On']);
     expect(f.calls).toEqual(['compatTool on', 'compatTool off']);
     expect(choosable(shown.filter((m) => m.title === 'Play from Steam').at(-1)!)).toContain('Compat. tool: Off');
+  });
+
+  /** macOS Sync's state (desktop/main.cjs syncState): Linux, on, its rules lacking MacOS, fixable here with Steam running. */
+  const SYNC = (over: Partial<SyncState> = {}): SyncState => ({
+    system: 'linux',
+    flatpak: false,
+    deck: false,
+    launch: false,
+    on: true,
+    rules: 'needed',
+    why: null,
+    ruleList: [],
+    stuck: 0,
+    canFix: true,
+    steamRunning: true,
+    ...over,
+  });
+
+  it('offers to fix Cloud for Mac where it is broken, asking first where that restarts Steam', async () => {
+    const no = newGame();
+    const f = fake({ system: 'linux', sync: SYNC() }, { compatTool: true });
+    no.g.hooks.steam = f.hook;
+    const asked = await drive(no.g, no.p, ['Fix Cloud for Mac', 'No']);
+    expect(asked.said).toContain(sq('This closes Steam and opens it again'));
+    expect(f.calls).toEqual([]);
+    const yes = newGame();
+    yes.g.hooks.steam = f.hook;
+    const done = await drive(yes.g, yes.p, ['Fix Cloud for Mac', 'Yes']);
+    expect(f.calls).toEqual(['fixCloud']);
+    expect(done.said).toContain(sq('Cloud fixed.'));
+    // Only saves to send again, the rules fine: fixed at once, in a Steam launch too, with nothing to ask.
+    const resend = newGame();
+    const r = fake(
+      { system: 'windows', launch: true, sync: SYNC({ system: 'windows', rules: 'ready', stuck: 4, canFix: false }) },
+      { playLine: true },
+    );
+    resend.g.hooks.steam = r.hook;
+    await drive(resend.g, resend.p, ['Fix Cloud for Mac']);
+    expect(r.calls).toEqual(['fixCloud']);
+  });
+
+  it('greys Fix Cloud for Mac where it cannot be done here, and hides it where nothing is wrong or macOS Sync is off', async () => {
+    const deck = newGame();
+    deck.g.hooks.steam = fake(
+      { system: 'linux', launch: true, sync: SYNC({ canFix: false, deck: true, launch: true }) },
+      { compatTool: true },
+    ).hook;
+    const grey = await drive(deck.g, deck.p, ['Paths']);
+    expect(grey.menus[0].labels).toContain('Fix Cloud for Mac');
+    expect(choosable(grey.menus[0])).not.toContain('Fix Cloud for Mac');
+    expect(grey.said).toContain(sq('Desktop Mode'));
+    for (const [sync, choices] of [
+      [SYNC({ rules: 'ready' }), { compatTool: true }],
+      [SYNC({ on: false }), {}],
+      [SYNC(), { compatTool: true, macSync: false }],
+      [SYNC({ rules: 'unreadable', why: 'odd' }), { compatTool: true }],
+    ] as const) {
+      const { g, p } = newGame();
+      g.hooks.steam = fake({ system: 'linux', sync }, choices).hook;
+      expect((await drive(g, p)).menus[0].labels).not.toContain('Fix Cloud for Mac');
+    }
+  });
+
+  it('says how macOS Sync stands in its note, and switches it on Windows and Linux but not a Mac', async () => {
+    const notes = async (status: Partial<SteamStatus>, choices: Partial<SteamChoices> = {}) => {
+      const { g, p } = newGame();
+      g.hooks.steam = fake(status, choices).hook;
+      return (await drive(g, p, ['Paths'])).said;
+    };
+    expect(await notes({ sync: SYNC({ rules: 'ready' }) }, { compatTool: true })).toContain(
+      sq('Checked: Cloud saves made here reach a Mac.'),
+    );
+    expect(await notes({ sync: SYNC({ rules: 'unreadable', why: 'odd' }) }, { compatTool: true })).toContain(
+      sq("Steam's settings can't be read"),
+    );
+    expect(await notes({ sync: SYNC({ rules: 'ready', stuck: 2 }) }, { compatTool: true })).toContain(
+      sq('2 saves made here went to Windows alone.'),
+    );
+    expect(await notes({ sync: SYNC() }, { macSync: false })).toContain(sq("Off: Cloud saves made here aren't checked for a Mac."));
+    const mac = await notes(
+      { system: 'mac', line: null, sync: SYNC({ system: 'mac', rules: 'ready', stuck: 3, canFix: false }) },
+      { macPlay: true },
+    );
+    expect(mac).toContain(sq("3 saves can't reach this Mac"));
+    const off = newGame();
+    const f = fake({ system: 'linux', sync: SYNC({ rules: 'ready' }) });
+    off.g.hooks.steam = f.hook;
+    await drive(off.g, off.p, ['macOS Sync: On']);
+    expect(f.calls).toEqual(['macSync off']);
+    const onMac = newGame();
+    const m = fake({ system: 'mac', line: null });
+    onMac.g.hooks.steam = m.hook;
+    expect(choosable((await drive(onMac.g, onMac.p)).menus[0])).not.toContain('macOS Sync: On');
+  });
+
+  it('asks Linux before turning the tool on where that closes Steam to fix the cloud rules', async () => {
+    const { g, p } = newGame();
+    const f = fake({ system: 'linux', sync: SYNC() });
+    g.hooks.steam = f.hook;
+    const { said } = await drive(g, p, ['Play from Steam', 'Compat. tool: Off', 'No']);
+    expect(said).toContain(sq('This closes Steam and opens it again'));
+    expect(f.calls).toEqual([]);
   });
 
   it("warns a Mac before changing Steam's settings, and does nothing on No", async () => {
@@ -636,7 +781,7 @@ describe('Steam Cloud saves in the menu', () => {
     try {
       return characterIds().flatMap((id) => {
         chooseCharacter(id);
-        return localSave.all().map((k) => k.data);
+        return localSave.all<SaveData>().map((k) => k.data);
       });
     } finally {
       chooseCharacter(null);
@@ -701,6 +846,125 @@ describe('Steam Cloud saves in the menu', () => {
     const { said } = await drive(g, p, ['Cloud Saves: Off']);
     expect(said).toContain(sq("Steam's saves can't be reached"));
     expect(f.recorded).toEqual([[true, 'unreadable']]);
+  });
+});
+
+describe('Steam Cloud saves on by default', () => {
+  afterEach(() => useStore());
+
+  /** The title's turn of Cloud saves on by default, each box answered by `script` as drive does; whether it showed one. */
+  async function atTitle(g: Game, p: FakePlatform, script: string[] = []) {
+    g.options.input = 'controller';
+    const todo = [...script];
+    const shown: Shown[] = [];
+    p.next = () => {
+      const m = g.menuShown;
+      if (!m) return Pad.A;
+      const now = { title: m.title, labels: [...m.labels], enabled: [...m.enabled] };
+      if (JSON.stringify(shown.at(-1)) !== JSON.stringify(now)) shown.push(now);
+      const want = todo[0] ?? 'OK';
+      if (!m.labels[m.at].startsWith(want)) return K.Down;
+      if (todo.length > 0) todo.shift();
+      return Pad.A;
+    };
+    const showed = await cloudByDefault(g);
+    return { showed, shown, said: sq(p.log) };
+  }
+
+  it("turns it on at an account's first Steam launch, copying this computer's saves in, and says so", async () => {
+    const { g, p } = newGame();
+    const f = fake({ launch: true }, { cloudOffered: true });
+    g.hooks.steam = f.hook;
+    fill(f.own, character('a', [save(g, 'Iolo', 3, 2000)]));
+    const { showed, shown, said } = await atTitle(g, p);
+    expect(showed).toBe(true);
+    expect(shown.map((s) => s.title)).toEqual(['Steam Cloud']);
+    expect(said).toContain(sq('Steam Cloud saves is on.'));
+    expect(f.steam.get(saveKeys('a')!.last)).toBe(f.own.get(saveKeys('a')!.last));
+    expect(f.recorded).toEqual([[true, undefined]]);
+    expect(f.state.used).toBe(true);
+  });
+
+  it('does nothing outside a Steam launch, once chosen, on a machine set up before it was the default, or twice', async () => {
+    for (const [status, choices] of [
+      [{ launch: false }, { cloudOffered: true }],
+      [{ launch: true }, { cloudOffered: false }],
+    ] as const) {
+      const { g, p } = newGame();
+      const f = fake(status, choices);
+      g.hooks.steam = f.hook;
+      expect((await atTitle(g, p)).showed).toBe(false);
+      expect(f.recorded).toEqual([]);
+    }
+    // Asked once a launch: where the app would not keep the switch, the title does not ask again.
+    const { g, p } = newGame();
+    const f = fake({ launch: true }, { cloudOffered: true });
+    f.state.unkept = "The app's settings couldn't be saved, so this can't change now.";
+    g.hooks.steam = f.hook;
+    expect((await atTitle(g, p)).showed).toBe(true);
+    expect((await atTitle(g, p)).showed).toBe(false);
+    expect(f.recorded).toHaveLength(1);
+  });
+
+  it("waits where Steam's folder can't be read, recording nothing", async () => {
+    const { g, p } = newGame();
+    const f = fake({ launch: true }, { cloudOffered: true });
+    f.state.steamReadable = false;
+    g.hooks.steam = f.hook;
+    expect((await atTitle(g, p)).showed).toBe(false);
+    expect(f.recorded).toEqual([]);
+  });
+
+  /** Iolo played on both sides apart: level 3 here at 2000, level 5 with Steam at 3000, from the same first save. */
+  const clashing = (g: Game, f: ReturnType<typeof fake>): void => {
+    const first = save(g, 'Iolo', 1, 1000);
+    fill(f.own, character('a', [save(g, 'Iolo', 3, 2000), first]));
+    fill(f.steam, character('a', [save(g, 'Iolo', 5, 3000), first]));
+  };
+
+  it('offers to turn it on where a character was played on both sides apart, keeping the newer and the other as an earlier save', async () => {
+    const { g, p } = newGame();
+    const f = fake({ launch: true }, { cloudOffered: true });
+    g.hooks.steam = f.hook;
+    clashing(g, f);
+    const here = f.own.get(saveKeys('a')!.last)!;
+    const there = f.steam.get(saveKeys('a')!.last)!;
+    const { shown, said } = await atTitle(g, p, ['Turn on', 'OK']);
+    expect(shown[0].title).toBe('Steam Cloud');
+    expect(shown[0].labels.join(' ')).toContain('Iolo');
+    expect(said).toContain(sq('The newer save of each is kept, and the other as an earlier save.'));
+    // Steam's (level 5, newer) stays the last save; this computer's is kept beside it, as an earlier one.
+    expect(f.steam.get(saveKeys('a')!.last)).toBe(there);
+    expect([...f.steam.values()]).toContain(here);
+    expect(f.recorded).toEqual([[true, undefined]]);
+    expect(said).toContain(sq('Steam Cloud saves is on.'));
+  });
+
+  it("keeps this computer's version as the last save where it is the newer", async () => {
+    const { g, p } = newGame();
+    const f = fake({ launch: true }, { cloudOffered: true });
+    g.hooks.steam = f.hook;
+    const first = save(g, 'Iolo', 1, 1000);
+    fill(f.own, character('a', [save(g, 'Iolo', 3, 4000), first]));
+    fill(f.steam, character('a', [save(g, 'Iolo', 5, 3000), first]));
+    const here = f.own.get(saveKeys('a')!.last)!;
+    const there = f.steam.get(saveKeys('a')!.last)!;
+    await atTitle(g, p, ['Turn on', 'OK']);
+    expect(f.steam.get(saveKeys('a')!.last)).toBe(here);
+    expect([...f.steam.values()]).toContain(there);
+  });
+
+  it('leaves it off on Leave off, copying nothing, and records that, so it is not offered again', async () => {
+    const { g, p } = newGame();
+    const f = fake({ launch: true }, { cloudOffered: true });
+    g.hooks.steam = f.hook;
+    clashing(g, f);
+    const steam = new Map(f.steam);
+    const { said } = await atTitle(g, p, ['Leave off', 'OK']);
+    expect(f.steam).toEqual(steam);
+    expect(f.recorded).toEqual([[false, undefined]]);
+    expect(f.state.used).toBeNull();
+    expect(said).toContain(sq('Steam Cloud saves stays off. It can be turned on in Steam (beta).'));
   });
 });
 

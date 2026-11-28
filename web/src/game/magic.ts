@@ -12,7 +12,7 @@
 
 import * as modern from './modernKarma.ts';
 import { SETTLEMENTS } from '../data/maps.ts';
-import { actorTileAt } from './actors.ts';
+import { actor, actorSlots, actorTileAt, lyingAt } from './actors.ts';
 import {
   aim,
   arenaFree,
@@ -28,6 +28,7 @@ import {
   passable,
   placeCombatant,
   released,
+  rememberFoe,
   spawned,
   poison,
   putToSleep,
@@ -39,6 +40,7 @@ import {
   stat,
   wake,
 } from './combat.ts';
+import { turnMember } from './turn.ts';
 import { explosion, shakeScreen, sleepTicks, TICK_MS } from './effects.ts';
 import {
   clearBorderChar,
@@ -61,7 +63,7 @@ import { K } from './io.ts';
 import { nightSky, viewGem } from './look.ts';
 import { toMoonstone } from './moongate.ts';
 import { Status } from './save.ts';
-import { effectsOf } from './settings.ts';
+import { eased, effectsOf } from './settings.ts';
 import { resurrect } from './shops.ts';
 import { A, T } from './tiles.ts';
 import { itemCounts, listBox, nextHeld, pickItem } from './zstats.ts';
@@ -356,7 +358,8 @@ export const POTION_COLOURS = [9, 14, 12, 10, 6, 13, 8, 15]; // blue, yellow, re
  * cast put first. To mix, every spell, in the game's order.
  */
 async function pickSpell(g: Game, casting: boolean, caster: number, mixing = false): Promise<number> {
-  const { choose, playRows, restoreView } = await import('./menu.ts');
+  const { choose, restoreView } = await import('./menu.ts');
+  const { playRows } = await import('./offers.ts');
   const s = g.s;
   // Each spell by what it does and the mixtures of it made ("Light x6"); greyed where it cannot be cast - or, mixing on a
   // controller (mixBySpell), where the party has not the reagents for one.
@@ -456,7 +459,17 @@ function resists(g: Game, caster: number, target: number): boolean {
 /** CAST_0032: a spell that attacks like a weapon (magic missile, fire bolt...). */
 async function attackSpell(g: Game, weapon: number): Promise<void> {
   g.s.weapon = weapon;
+  await aimedSpell(g, weapon);
+}
+
+/**
+ * A spell flown at one foe like a weapon's shot (a bolt, a field): the foe aimed at is the caster's to open on next, as
+ * one aimed at with Attack is - in the dark too (combat.ts rememberFoe).
+ */
+async function aimedSpell(g: Game, weapon: number): Promise<void> {
+  g.cancelled = false;
   await attackWith(g, g.s.combatTurn, weapon);
+  if (!g.cancelled) rememberFoe(g, g.s.combatTurn, -1, true);
 }
 
 /** CAST_004c: a field: in a dungeon one before the party; in combat thrown like a missile. */
@@ -473,7 +486,7 @@ async function fieldSpell(g: Game, n: number): Promise<number> {
     return -1;
   }
   s.weapon = g.data.bytes(0x4592, 4)[n];
-  await attackWith(g, s.combatTurn, s.weapon);
+  await aimedSpell(g, s.weapon);
   return -1;
 }
 
@@ -569,14 +582,12 @@ async function anSanct(g: Game): Promise<number> {
     await castEffect(g, 2);
     return 1;
   }
-  for (let a = 0; a < 0x20; a++) {
-    const actor = s.actors[a];
-    if (actor.tile === 1 && actor.x === s.dx && actor.y === s.dy && (s.mapId > 0x7f || actor.z === s.level)) {
-      actor.b5 &= 0x7f;
-      g.bumped.set(thingKey(g, s.dx, s.dy), 'disarmed'); // the bump opens it next (bumpAct.ts)
-      await castEffect(g, 2);
-      return 1;
-    }
+  const chest = lyingAt(g, s.dx, s.dy, s.level, (t) => t === 1);
+  if (chest) {
+    chest.b5 &= 0x7f;
+    g.bumped.set(thingKey(g, s.dx, s.dy), 'disarmed'); // the bump opens it next (bumpAct.ts)
+    await castEffect(g, 2);
+    return 1;
   }
   return 0;
 }
@@ -589,6 +600,7 @@ async function anCorpXen(g: Game): Promise<void> {
     if (
       !immune(g, i) &&
       (c.flags & (CF.Player | CF.Monster)) === CF.Monster &&
+      !sparedOurs(g, i) &&
       (enemyFlags(g, c.who) & 0xff & EF.Undead) !== 0 &&
       !resists(g, g.s.combatTurn, i)
     ) {
@@ -629,7 +641,7 @@ async function kalXen(g: Game): Promise<number> {
     }
     const i = placeCombatant(g, kind, 0, s.dx, s.dy, s.level);
     if (i < 0) return 0;
-    const a = s.actors[g.combat[i].actor];
+    const a = actor(g, g.combat[i].actor);
     a.anim = a.tile = A.Circle;
     const { reveal } = await import('./effects.ts');
     await reveal(g, kind * 4 + 0x140, s.dx, s.dy);
@@ -645,7 +657,7 @@ async function inPor(g: Game): Promise<number> {
   const s = g.s;
   if (s.mapId > 0x7f) {
     const c = g.combat[s.combatTurn];
-    const a = s.actors[c.actor];
+    const a = actor(g, c.actor);
     if (s.combatFlags & 2) return 0;
     await castEffect(g, 3);
     for (let n = 0; n < 7; n++) {
@@ -687,7 +699,7 @@ async function quasWis(g: Game): Promise<void> {
     const c = g.combat[i];
     if (c.flags !== 0 && (c.flags & CF.Player) === 0 && (c.flags & CF.Invisible) !== 0) {
       c.flags &= ~CF.Invisible;
-      const a = g.s.actors[c.actor];
+      const a = actor(g, c.actor);
       a.anim = a.tile;
       overlayActors(g);
       drawView(g);
@@ -771,14 +783,15 @@ async function anExXen(g: Game): Promise<number> {
   const s = g.s;
   g.say(0x45bb); // "Creature: "
   if ((await aim(g, s.combatTurn, 0xf)) === 0) return -1;
+  rememberFoe(g, s.combatTurn, -1, true); // the caster's to open on next, in the dark too
   await castEffect(g, 6);
   if ((tileAt(g, s.crossX, s.crossY) & 0xfe) === T.T84) return 0;
   const i = combatantAt(g, s.crossX, s.crossY);
   if (i < 0 || immune(g, i) || !onMonsterSide(g, i) || resists(g, s.combatTurn, i)) return 0;
-  g.combat[i].flags ^= CF.Charmed;
-  // (Charmed now, by the caster - or freed: Game.charmedBy, for the eased rules' roll.)
-  if (g.combat[i].flags & CF.Charmed) g.charmedBy.set(i, s.combatTurn);
+  // Charmed now, by the caster (combat.ts charm: Game.charmedBy, for the eased rules' roll; Solo Mode ended) - or freed.
+  if (!(g.combat[i].flags & CF.Charmed)) charm(g, i, s.combatTurn);
   else {
+    g.combat[i].flags &= ~CF.Charmed;
     g.charmedBy.delete(i);
     released(g, i); // a daemon within, cast out (combat.ts castOut)
   }
@@ -796,6 +809,7 @@ async function betRelXen(g: Game): Promise<number> {
   const s = g.s;
   g.say(0x45d1); // "Creature: "
   if ((await aim(g, s.combatTurn, 0xf)) === 0) return -1;
+  rememberFoe(g, s.combatTurn, -1, true); // the caster's to open on next, in the dark too
   await castEffect(g, 6);
   const i = combatantAt(g, s.crossX, s.crossY);
   if (i < 0 || immune(g, i) || resists(g, s.combatTurn, i)) return 0;
@@ -808,7 +822,7 @@ async function betRelXen(g: Game): Promise<number> {
 /** CAST_0afe_LorSanct: the caster turns invisible. */
 async function lorSanct(g: Game): Promise<number> {
   const c = g.combat[g.s.combatTurn];
-  g.s.actors[c.actor].anim = A.Invisible;
+  actor(g, c.actor).anim = A.Invisible;
   c.flags |= CF.Invisible;
   await castEffect(g, 7);
   return 1;
@@ -823,18 +837,34 @@ async function inQuasXen(g: Game): Promise<number> {
   await castEffect(g, 7);
   const i = combatantAt(g, s.crossX, s.crossY);
   if (i < 0) return 0;
-  const actor = s.actors.findIndex((a) => a.tile === 0);
-  if (actor < 0) return 0;
+  let free = -1;
+  for (const [k, a] of actorSlots(g)) {
+    if (a.tile === 0) {
+      free = k;
+      break;
+    }
+  }
+  if (free < 0) return 0;
   const slot = g.combat.findIndex((c) => c.flags === 0);
   if (slot < 0) return 0;
   g.combat[slot].b.set(g.combat[i].b);
-  g.combat[slot].actor = actor;
-  s.actors[actor].b.set(s.actors[g.combat[i].actor].b);
+  g.combat[slot].actor = free;
+  // Whatever the slot's last occupant left is not the clone's (as placeCombatant clears it); a charm comes with it -
+  // a clone of a creature bound to the party bound too, never to shake it off (combat.ts shakeCharm).
+  g.splitLimit.delete(slot);
+  g.splits.delete(slot);
+  g.summoned.delete(slot);
+  g.gone.delete(slot);
+  g.snapMemory = g.snapMemory.map((m) => (m === slot ? -1 : m));
+  const by = g.charmedBy.get(i);
+  if (by !== undefined) g.charmedBy.set(slot, by);
+  else g.charmedBy.delete(slot);
+  actor(g, free).b.set(actor(g, g.combat[i].actor).b);
   // The original tries random squares until one is free.
   for (let n = 0; n < 1000; n++) {
     if (randomSquare(g) && arenaFree(g, A.Avatar, s.dx, s.dy)) {
-      s.actors[actor].x = g.combat[slot].x = s.dx;
-      s.actors[actor].y = g.combat[slot].y = s.dy;
+      actor(g, free).x = g.combat[slot].x = s.dx;
+      actor(g, free).y = g.combat[slot].y = s.dy;
       return 1;
     }
   }
@@ -847,11 +877,20 @@ async function corpInQuas(g: Game): Promise<void> {
   await castEffect(g, 7);
   for (let i = 0; i < 0x20; i++) {
     const c = g.combat[i];
-    if ((c.flags & (CF.Player | CF.Monster)) === CF.Monster && !immune(g, i) && !resists(g, g.s.combatTurn, i)) {
+    if ((c.flags & (CF.Player | CF.Monster)) === CF.Monster && !sparedOurs(g, i) && !immune(g, i) && !resists(g, g.s.combatTurn, i)) {
       c.hp = 1;
       c.flags |= CF.F2;
     }
   }
+}
+
+/**
+ * A creature on the party's side - summoned, or charmed to it - passed over by the party's own Fear and An Corp Xen,
+ * with the eased rules (the port's): 1988's spells struck every creature not a member, the party's daemon brought to
+ * 1 hit point and set to flee. The Classic rules keep that.
+ */
+function sparedOurs(g: Game, i: number): boolean {
+  return eased(g.options) && !onMonsterSide(g, i);
 }
 
 /** CAST_0cf0_PorRelVas: to a buried moonstone's place. */
@@ -876,7 +915,7 @@ async function porRelVas(g: Game): Promise<number> {
 /** CAST_0d4c_AnTym: time stops (not before a Shadowlord). */
 async function anTym(g: Game): Promise<number> {
   await castEffect(g, 8);
-  if (g.s.actors.some((a) => a.tile === 0xfc)) {
+  if ([...actorSlots(g)].some(([, a]) => a.tile === 0xfc)) {
     g.say(0x45f2); // "Magic absorbed!\n"
     if (!g.soundOff) await g.sound.pulse(0x2648, 1, 28000, 1000, 2);
     return 0;
@@ -896,7 +935,7 @@ async function summonDaemon(g: Game, scroll: boolean): Promise<number> {
     const i = placeCombatant(g, 0x26, 0, s.dx, s.dy, s.level);
     if (i < 0) return 0;
     if (!g.soundOff) await g.sound.pulse(0xac8, 1, 12000, 500, 5);
-    const a = s.actors[g.combat[i].actor];
+    const a = actor(g, g.combat[i].actor);
     a.tile = a.anim = A.Circle;
     const { reveal } = await import('./effects.ts');
     await reveal(g, 0x1d8, s.dx, s.dy);
@@ -945,8 +984,8 @@ async function dispelField(g: Game, spell: boolean): Promise<number> {
   if ((await castDirection(g)) === 0) return -1;
   if (spell) await castEffect(g, 4);
   for (let a = 0; a < 0x20; a++) {
-    const actor = s.actors[a];
-    if ((actor.tile & 0xfc) === 0xe8 && actor.x === s.dx && actor.y === s.dy) {
+    const rec = actor(g, a);
+    if ((rec.tile & 0xfc) === 0xe8 && rec.x === s.dx && rec.y === s.dy) {
       removeCombatant(g, a + 1);
       return 1;
     }
@@ -1104,9 +1143,9 @@ export function canCast(g: Game, who: number, spell: number): boolean {
 /** Whoever can cast it with the most mana to spare - in a fight, the member whose turn it is, if they can - or -1. */
 function bestCaster(g: Game, spell: number): number {
   const s = g.s;
-  // In a fight only the member whose turn it is acts: another's mana is not theirs to spend.
+  // In a fight only the member whose turn it is acts: another's mana is not theirs to spend, nor a member's a creature's.
   if (s.mapId > 0x7f) {
-    const who = g.combat[s.combatTurn]?.who ?? -1;
+    const who = turnMember(g);
     return who >= 0 && who < s.partySize && canCast(g, who, spell) ? who : -1;
   }
   let best = -1;
@@ -1146,12 +1185,12 @@ export function unlockAnyCaster(g: Game): number {
 }
 
 /** An Sanct on chest `actor`, cast by `who` (loot.ts): its mixture and mana spent, and its trap gone for certain. */
-export async function unlockChest(g: Game, actor: number, who: number): Promise<void> {
+export async function unlockChest(g: Game, slot: number, who: number): Promise<void> {
   const s = g.s;
   const circle = Math.trunc(AN_SANCT / 6) + 1;
   s.mixtures[AN_SANCT]--;
   s.members[who].mp -= circle;
-  const a = s.actors[actor];
+  const a = actor(g, slot);
   a.b5 &= 0x7f;
   g.bumped.set(thingKey(g, a.x, a.y), 'disarmed');
   g.vitalsDirty = 1;
@@ -1787,7 +1826,7 @@ async function useScroll(g: Game, n: number): Promise<number> {
   return ok;
 }
 
-/** CAST_135a_UsePotion: by colour, though now and then a potion is not what it seemed. */
+/** CAST_135a_UsePotion: by colour, though with the Classic rules now and then a potion is not what it seemed. */
 export async function usePotion(g: Game, n: number): Promise<number> {
   const s = g.s;
   let ok = 1;
@@ -1802,9 +1841,16 @@ export async function usePotion(g: Game, n: number): Promise<number> {
     return m;
   }
   await castEffect(g, n);
-  const r = g.random(0, 0xf);
-  if (r === 0) n = 4;
-  else if (r === 1) n = g.random(0, 7);
+  // 1988's surprise, the Classic rules' alone: one potion in sixteen the sleep potion, whatever its colour, and one in
+  // sixteen any of the eight - and said, where 1988 said only what it did ("Slept!"), which read as a fault. The Story
+  // and Modern rules give every potion what its colour says.
+  if (g.options.rules === 'classic') {
+    const drunk = n;
+    const r = g.random(0, 0xf);
+    if (r === 0) n = 4;
+    else if (r === 1) n = g.random(0, 7);
+    if (n !== drunk) g.print('The potion was not what it seemed!\n');
+  }
   const p = s.members[m];
   const me = g.combat[s.combatTurn];
   const noEffect = (): void => g.say(0x474c); // "\nNo noticeable effect now!\n"
@@ -1861,7 +1907,7 @@ export async function usePotion(g: Game, n: number): Promise<number> {
     case 5: // purple: the drinker becomes a rat
       if (s.mapId > 0x7f) {
         g.say(0x4739); // "Poof!\n"
-        const a = s.actors[me.actor];
+        const a = actor(g, me.actor);
         a.tile = a.anim = 0x90;
       } else noEffect();
       break;
@@ -1869,7 +1915,7 @@ export async function usePotion(g: Game, n: number): Promise<number> {
       if (s.mapId > 0x7f) {
         me.flags |= CF.Invisible;
         g.say(0x4740); // "Invisible!\n"
-        const a = s.actors[me.actor];
+        const a = actor(g, me.actor);
         a.tile = a.anim = A.Invisible;
       } else noEffect();
       break;
@@ -1892,6 +1938,7 @@ function useMoonstone(g: Game, n: number): void {
     s.moonstoneY[n] = s.y;
     s.moonstoneHeld[n] = s.mapId;
     s.moonstoneZ[n] = s.level;
+    g.objects.uncovered &= ~(1 << n); // buried: to be dug up again
   } else {
     g.say(0x477c); // "cannot be buried here!\n"
   }

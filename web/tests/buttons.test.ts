@@ -5,6 +5,7 @@ import { getChar, getCommandKey, selectDirection, selectMember } from '../src/ga
 import { K, Pad } from '../src/game/io.ts';
 import { choose } from '../src/game/menu.ts';
 import { newGame } from './helpers.ts';
+import { actor } from '../src/game/actors.ts';
 
 /**
  * The buttons' one meaning each (the port's): A chooses and B backs out everywhere; X attacks and Y casts; Start or
@@ -66,6 +67,24 @@ describe('Start and Select, wherever the game waits', () => {
     expect(await getCommandKey(g, 'outdoors')).toBe(0x43);
     expect(save).toBe(true);
   });
+
+  it('pause in a dungeon with Save game and Save and quit both there, as 1988 saved there', async () => {
+    const { g, p } = controller();
+    let lines: { save?: boolean; quit?: boolean } = {};
+    p.keys.push(Pad.Start);
+    p.next = () => {
+      const m = g.menuShown;
+      if (m?.title === 'Paused') {
+        lines = { save: m.enabled[m.labels.indexOf('Save game')], quit: m.enabled[m.labels.indexOf('Save and quit')] };
+        return Pad.B;
+      }
+      return Pad.Y;
+    };
+    g.s.mapId = 0x21;
+    expect(g.inDungeon).toBe(true);
+    await getCommandKey(g, 'dungeon');
+    expect(lines).toEqual({ save: true, quit: true });
+  });
 });
 
 describe('X and Y inside a command', () => {
@@ -104,7 +123,8 @@ describe('auto combat', () => {
     const ours = g.combat[6];
     Object.assign(ours, { flags: CF.Monster | CF.Charmed, who: 0, x: 5, y: 5, hp: 20 });
     const foe = g.combat[7];
-    Object.assign(foe, { flags: CF.Monster, who: 0, x: 5, y: 4, hp: 20 });
+    Object.assign(foe, { flags: CF.Monster, who: 0, x: 5, y: 4, hp: 20, actor: 8 });
+    Object.assign(actor(g, 8), { tile: 0x50, anim: 0x50, x: 5, y: 4, z: 0 }); // standing on the field, to be struck
     s.combatTurn = 6;
     s.crosshair = 0;
     expect(await autoKey(g)).toBe(0x41);

@@ -1,11 +1,15 @@
-/** The Steam options, each off until turned on. `cloud` is per Steam account id; `results` is each option's last on/off result; `lineOnAt` is when a launch-line option was last turned on (ms since 1970, 0 never). */
+/** The Steam options, each off until turned on. `cloud` is per Steam account id (false: turned off; missing: not yet chosen); `results` is each option's last on/off result; `lineOnAt` is when a launch-line option was last turned on (ms since 1970, 0 never). */
 export interface SteamOptions {
   playLine: boolean;
   compatTool: boolean;
   macPlay: boolean;
+  /** macOS Sync: whether the app checks, and offers to fix, that Cloud saves made here reach a Mac (on unless turned off). */
+  macSync: boolean;
   cloud: Record<string, boolean>;
   results: Record<string, string>;
   lineOnAt: number;
+  /** Whether Cloud saves comes on by itself at an account's first Steam launch (a machine whose options were first written by a version with it as the default). */
+  cloudDefault: boolean;
 }
 /** What `file` holds; all off where it is missing or unreadable. */
 export function readOptions(file: string): SteamOptions;
@@ -20,6 +24,8 @@ export interface OptionEffects {
   removeTool(): void;
   macSetup(): Promise<'done' | 'steam-running' | 'not-owned' | 'app-not-in-place'>;
   macRestore(): Promise<'done' | 'steam-running' | 'kept-unusable'>;
+  /** Linux: the game's cloud rules given MacOS (steamSetup.cjs linuxCloudSetup), or null where Steam may not be closed from here. */
+  linuxCloud?(): Promise<'done' | 'fixed' | 'restarted' | 'steam-running' | 'not-owned' | null>;
 }
 /** An option switched: the options now (to be written), whether it is on, what to say, and a launch line to show. */
 export interface Switched {
@@ -45,3 +51,5 @@ export function switchAndKeep(
   file: string,
   args: Parameters<typeof switchOption>[0],
 ): Promise<{ on: boolean; message: string; line?: string } | null>;
+/** What to tell the player of giving Linux's cloud rules MacOS: a linuxCloudSetup result, or 'not-here'. */
+export function cloudRuleMessage(result: string): string;

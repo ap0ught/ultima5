@@ -8,24 +8,17 @@
  * ui/pageHooks.ts).
  */
 
+import { GAME_ID } from '../brand.ts';
 import { kept } from './keyStore.ts';
 import { charKey, chooseCharacter, MAX_CHARACTERS, newCharacter } from './characters.ts';
-import { DEFAULT_APPEARANCE, FIGURES, SKIN, type Appearance } from './appearance.ts';
-import type { Game } from './game.ts';
+import type { GameCore } from './gameCore.ts';
 import { choose, showText, wrap } from './menu.ts';
 import { loadOptions, normaliseOptions, saveOptions, type Options } from './settings.ts';
-import {
-  avatarName,
-  characters,
-  currentCharacter,
-  deleteCharacter,
-  localSave,
-  parseSave,
-  roomForCharacter,
-  serialize,
-  type Character,
-  type SaveData,
-} from './storage.ts';
+import { characters, currentCharacter, deleteCharacter, localSave, roomForCharacter, type Character } from './storage.ts';
+import { saveCodec, type StoredSave } from './saveCodec.ts';
+
+/** The portable character card is Ultima V's own drawing (characterCard.ts), kept available here for callers. */
+export { characterImage } from './characterCard.ts';
 
 /** What the page can carry a game's text through. Each throws where the page may not. */
 export interface Transfer {
@@ -147,10 +140,10 @@ export function mendImport(text: string): string {
  */
 export function readImport(text: string): Exported {
   try {
-    return parseSave(text);
+    return saveCodec().parse(text);
   } catch (e) {
     try {
-      return parseSave(mendImport(text));
+      return saveCodec().parse(mendImport(text));
     } catch {
       throw e;
     }
@@ -158,14 +151,14 @@ export function readImport(text: string): Exported {
 }
 
 /** An exported game: the save, and the settings of the character it is (older files have none). */
-type Exported = SaveData & { settings?: Partial<Options> };
+type Exported = StoredSave & { settings?: Partial<Options> };
 
 /**
  * The game to export: the one in play, or at the title character `id`'s saved one (the current character's with
  * none named: the newest that reads, where the last will not), each with their settings; null if there is none.
  */
-export function exportText(g: Game, id: string | null = null): string | null {
-  if (g.inPlay) return asciiJson({ ...serialize(g), settings: g.options });
+export function exportText(g: GameCore, id: string | null = null): string | null {
+  if (g.inPlay) return asciiJson({ ...saveCodec().serialize(g), settings: g.options });
   const who = id ?? currentCharacter();
   const saved = who === null ? null : (characters().find((c) => c.id === who)?.data ?? null);
   if (!saved) return null;
@@ -187,7 +180,7 @@ export function exportName(when = new Date(), who = ''): string {
   const two = (n: number): string => String(n).padStart(2, '0');
   const day = `${when.getFullYear()}${two(when.getMonth() + 1)}${two(when.getDate())}`;
   const name = who.replace(/[^A-Za-z0-9]/g, '');
-  return `ultima5-${name ? `${name}-` : ''}${day}-${two(when.getHours())}${two(when.getMinutes())}.json`;
+  return `${GAME_ID}-${name ? `${name}-` : ''}${day}-${two(when.getHours())}${two(when.getMinutes())}.json`;
 }
 
 export function importFileLabel(fileName: string): string {
@@ -198,31 +191,13 @@ export function importFileLabel(fileName: string): string {
   return `${name} · ${day.slice(0, 4)}-${day.slice(4, 6)}-${day.slice(6)} ${clock.slice(0, 2)}:${clock.slice(2)} · ${extension.toUpperCase()}`;
 }
 
-const xml = (value: string): string => value.replace(/[&<>\"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', "'": '&apos;' })[c]!);
-const hex = (value: number): string => `#${value.toString(16).padStart(6, '0')}`;
-
-/** A portable character card: an SVG portrait and labels, with the complete JSON save in base64 metadata. */
-export function characterImage(text: string, when = new Date()): string {
-  const save = parseSave(text);
-  const look: Appearance = save.appearance ?? DEFAULT_APPEARANCE;
-  const name = avatarName(save) || 'The nameless';
-  const figure = FIGURES[look.figure]?.name ?? FIGURES[0].name;
-  const skin = SKIN[look.skin] ?? SKIN[DEFAULT_APPEARANCE.skin];
-  const savedAt = new Date(save.written || when.getTime()).toLocaleString();
-  const encoded = btoa(unescape(encodeURIComponent(text)));
-  const face = hex(skin[0]);
-  const shade = hex(skin[2]);
-  const clothes = ['#344e86', '#6b3d91', '#3c7a55', '#8a3d3d', '#78602c'][look.figure] ?? '#344e86';
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480" viewBox="0 0 640 480"><metadata id="ultima5-save" data-format="ultima5-json-base64">${encoded}</metadata><rect width="640" height="480" fill="#171522"/><rect x="24" y="24" width="592" height="432" rx="16" fill="#29243b" stroke="#d7b56d" stroke-width="4"/><text x="320" y="72" fill="#f4d99b" font-family="sans-serif" font-size="34" text-anchor="middle" font-weight="bold">${xml(name)}</text><text x="320" y="108" fill="#c8bfd8" font-family="sans-serif" font-size="20" text-anchor="middle">${xml(figure)}</text><g shape-rendering="crispEdges"><path fill="${clothes}" d="M220 395v-95h55v-55h90v55h55v95z"/><rect fill="${face}" x="270" y="150" width="100" height="105"/><path fill="${shade}" d="M270 215h100v40H270z"/><path fill="#211b24" d="M260 145h120v28H260zM275 130h90v20h-90z"/><rect fill="#171522" x="290" y="190" width="14" height="14"/><rect fill="#171522" x="336" y="190" width="14" height="14"/><rect fill="#d7b56d" x="306" y="225" width="28" height="8"/><rect fill="#d7b56d" x="310" y="300" width="20" height="80"/></g><text x="320" y="430" fill="#c8bfd8" font-family="sans-serif" font-size="18" text-anchor="middle">Saved ${xml(savedAt)}</text></svg>`;
-}
-
 /** A character, as a list of them names each: the Avatar's name ("Shalom"). */
-const nameOf = (c: Character): string => avatarName(c.data) || 'The nameless';
+const nameOf = (c: Character): string => saveCodec().avatarName(c.data) || 'The nameless';
 
-const say = async (g: Game, title: string, text: string): Promise<void> => void (await showText(g, title, wrap(text)));
+const say = async (g: GameCore, title: string, text: string): Promise<void> => void (await showText(g, title, wrap(text)));
 
 /** Export: the game, to the clipboard or a file. */
-export async function exportGame(g: Game): Promise<void> {
+export async function exportGame(g: GameCore): Promise<void> {
   const t = g.hooks.transfer;
   if (!t) return;
   // At the title, with more than one character: whose, first.
@@ -241,7 +216,7 @@ export async function exportGame(g: Game): Promise<void> {
   }
   const text = exportText(g, id);
   if (!text) return say(g, 'Export', 'There is no saved game to export.');
-  const fileName = exportName(new Date(), avatarName(parseSave(text)));
+  const fileName = exportName(new Date(), saveCodec().avatarName(saveCodec().parse(text)));
   const destination = await choose(
     g,
     'Export where?',
@@ -295,7 +270,7 @@ export async function exportGame(g: Game): Promise<void> {
  * one of the same name is kept, in their game's place if the player would rather. True if it was: the page is then
  * loaded again, to start from the title with it.
  */
-export async function importGame(g: Game): Promise<boolean> {
+export async function importGame(g: GameCore): Promise<boolean> {
   const t = g.hooks.transfer;
   if (!t) return false;
   const from = await choose(g, 'Import', [{ label: 'From the clipboard' }, { label: 'From a file' }], 0, true);
@@ -348,8 +323,8 @@ export async function importGame(g: Game): Promise<boolean> {
   const { settings: sent, ...save } = file;
   // The settings of a game exported before the mixer say Music and Sound FX in the old way: put in today's words first.
   const settings = sent && normaliseOptions(sent);
-  const name = avatarName(save) || 'The nameless';
-  const same = characters().find((c) => avatarName(c.data) === avatarName(save));
+  const name = saveCodec().avatarName(save) || 'The nameless';
+  const same = characters().find((c) => saveCodec().avatarName(c.data) === saveCodec().avatarName(save));
   // A new character only where there is room for one (MAX_CHARACTERS); a namesake's place may always be taken.
   const room = roomForCharacter();
   if (!same && !room) {

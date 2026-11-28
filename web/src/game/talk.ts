@@ -16,7 +16,7 @@ import { Game } from './game.ts';
 import { heardOfThings, noteConversation, noteSleeper } from './journal.ts';
 import { getChar, getCharYN, getString, selectDirection } from './input.ts';
 import { saysWord } from './cmds.ts';
-import { actorTileAt } from './actors.ts';
+import { actor, actorTileAt } from './actors.ts';
 import { scheduleSlot } from './npc.ts';
 import { T } from './tiles.ts';
 import { callGuards, npcOfActor, removeNpc, setNpcKilled, begone } from './town.ts';
@@ -385,8 +385,8 @@ async function payGold(k: Talk): Promise<number> {
     t.keysBefore = null;
     vitals(g);
     // The Modern karma: alms to a beggar, each once a game day (modernKarma.ts); 1988's, below, as ever.
-    if ((s.actors[s.npcs[t.npc].actor].tile & 0xfc) === 0x6c) modern.alms(g, t.npc);
-    if ((s.actors[s.npcs[t.npc].actor].tile & 0xfc) === 0x6c && s.turn >= 100) {
+    if ((actor(g, s.npcs[t.npc].actor).tile & 0xfc) === 0x6c) modern.alms(g, t.npc);
+    if ((actor(g, s.npcs[t.npc].actor).tile & 0xfc) === 0x6c && s.turn >= 100) {
       s.turn = 0;
       s.karma = inc(s.karma, 1, 99);
       if (s.gold === 0) s.karma = inc(s.karma, 2, 99);
@@ -514,7 +514,7 @@ async function partyWords(k: Talk): Promise<void> {
   // What has been said so far in this conversation is learnt before the choice is offered, so that a word a
   // townsman has just let fall can be asked about while still standing before them.
   g.words.learn(g, g.recording ?? '');
-  const { answerMenu, sayMenu } = await import('./menu.ts');
+  const { answerMenu, sayMenu } = await import('./talkMenus.ts');
   t.echo = null;
   // Asked a question, the player answers it: yes, no, or a word the question is listening for that they have heard
   // somewhere. Asked their name, they give it. Otherwise it is their turn to ask.
@@ -1307,7 +1307,7 @@ async function guardDemands(g: Game): Promise<number> {
     g.say(0x90fc); // "Give now the\npassword, bearer\nof the Badge!"
     g.printChar('"');
     g.say(0x9128); // "\n\nYour response?\n"
-    const { askWord } = await import('./menu.ts');
+    const { askWord } = await import('./talkMenus.ts');
     const word = (await askWord(g, 0xe, 'Password', [g.t(0x4a9a)], true)).toUpperCase().slice(0, 4);
     g.printChar('\n');
     if (word === g.t(0x4a9a).toUpperCase()) {
@@ -1331,7 +1331,7 @@ export async function talkToNpc(g: Game, npc: number): Promise<number> {
   const sch = s.schedules[npc];
   if (sch.type(me.fe) === 4) {
     sch.setType(me.fe, 1);
-  } else if (s.actors[me.actor].tile === 0x70 && ((me.fe & 1) === 0 || me.fa === 0)) {
+  } else if (actor(g, me.actor).tile === 0x70 && ((me.fe & 1) === 0 || me.fa === 0)) {
     g.say(0x9148); // "The guard offers\nno response!\n"
     return 0;
   }

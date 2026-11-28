@@ -5,20 +5,23 @@
  * a choice).
  */
 
+import { GAME_NAME, storageKey } from './brand.ts';
 import { GameFiles } from './data/files.ts';
 import { runInstaller } from './install/installer.ts';
 import { loadInstalled, saveInstalled } from './install/store.ts';
 import { complete, identify, listed } from './install/gameFiles.ts';
 import { scanOutcome } from './install/scan.ts';
-import { noteFilesFrom, steamFound, steamLaunch, steamNative } from './install/sources.ts';
-import { STEAM_NOTED_KEY, steamStore, useStore } from './game/keyStore.ts';
+import { noteFilesFrom, steamFound, steamLaunch, steamNative, type SyncState } from './install/sources.ts';
+import { PAD_SEEN_KEY, STEAM_NOTED_KEY, steamStore, useStore } from './game/keyStore.ts';
+import type { TitleNote } from './game/gameCore.ts';
+import { fixLabel, syncFixable, syncProblem, syncText } from './game/macSync.ts';
 
 /** Whether the page has said its note already: it is said once a launch. */
 let told = false;
 /** The note, once worked out (null: none to say this launch), as the title looks for it at every tick. */
-let settled: { text: string; seen: () => void } | null | undefined;
-const FOUND_KEY = 'ultima5.steamFoundNoted';
-const FOUND = 'Found Ultima V in your Steam library.';
+let settled: TitleNote | null | undefined;
+const FOUND_KEY = storageKey('steamFoundNoted');
+const FOUND = `Found ${GAME_NAME} in your Steam library.`;
 /** Whether this launch took Steam's copy and has yet to say so. */
 let foundPending = false;
 /** Whether Cloud saves is on but Steam's saves could not be reached this launch. */
@@ -27,6 +30,13 @@ let unreachable = false;
 let cloudAccount: string | null = null;
 const UNREACHABLE = "Steam's saves can't be reached; using this computer's saves.";
 const FIRST_LAUNCH = 'Saves made while playing from Steam stay with Steam. Turning Steam Cloud saves off copies them back.';
+/**
+ * A Steam Deck's buttons under Steam's own layout for Ultima V - keyboard and mouse, as the DOS game wants - reach the
+ * engine as keys it does not use, and no gamepad at all. Said once, on a Deck that Steam started, until a gamepad has
+ * reached the game here.
+ */
+const PAD_NOTE = `Buttons do nothing? In Steam's controller settings for ${GAME_NAME}, choose the Gamepad template.`;
+const PAD_NOTED_KEY = storageKey('deckPadNoted');
 
 /** The copy installed in this browser, if it is whole and as it was installed; else why not (or nothing, never installed). */
 async function installedCopy(): Promise<{ files: GameFiles | null; notice?: string }> {
@@ -81,14 +91,14 @@ export function chooseStore(): void {
  * saves is on but Steam's saves cannot be reached, that this computer's are in use (each launch it applies), or, the
  * first time on this machine that Cloud saves is on for the account, how the saves are kept. Null otherwise.
  */
-export function steamNote(): { text: string; seen: () => void } | null {
+export function steamNote(): TitleNote | null {
   if (told) return null;
   if (settled === undefined) settled = noteFor();
   return settled;
 }
 
 /** steamNote's note, worked out from the launch and the options. What explains the saves in play goes first. */
-function noteFor(): { text: string; seen: () => void } | null {
+function noteFor(): TitleNote | null {
   if (unreachable) return { text: UNREACHABLE, seen: () => void (told = true) };
   if (foundPending) {
     return {
@@ -103,15 +113,59 @@ function noteFor(): { text: string; seen: () => void } | null {
       },
     };
   }
+  return cloudNote() ?? macSyncNote() ?? padNote();
+}
+
+/**
+ * macOS Sync (game/macSync.ts): said every launch while Cloud saves made here don't reach a Mac - in a Steam launch with
+ * Cloud saves on (on a Mac, those made elsewhere that can't reach it), and outside Steam where the fix can be made
+ * from here - with Fix now beside OK where it can. Nothing with macOS Sync off.
+ */
+function macSyncNote(): TitleNote | null {
+  const steam = steamNative();
+  let s: SyncState | null;
+  try {
+    s = steam?.sync?.() ?? null;
+  } catch {
+    return null;
+  }
+  if (!steam || !s || !syncProblem(s)) return null;
+  const launched = steamLaunch().steam;
+  if (launched ? cloudAccount === null : s.system === 'mac' || !syncFixable(s)) return null;
+  return {
+    text: syncText(s),
+    seen: () => void (told = true),
+    ...(syncFixable(s) ? { action: { label: fixLabel(s), run: () => steam.fixCloud() } } : {}),
+  };
+}
+
+/** Said once, the first time on this machine that Cloud saves is on for the account. */
+function cloudNote(): TitleNote | null {
   if (cloudAccount === null) return null;
-  const key = `${STEAM_NOTED_KEY}.${cloudAccount}`;
+  return once(`${STEAM_NOTED_KEY}.${cloudAccount}`, FIRST_LAUNCH);
+}
+
+/** Said once, on a Steam Deck that Steam started, where no gamepad has reached the game yet. */
+function padNote(): TitleNote | null {
+  const launch = steamLaunch();
+  if (!launch.steam || launch.deck !== true) return null;
+  try {
+    if (localStorage.getItem(PAD_SEEN_KEY) !== null) return null;
+  } catch {
+    return null;
+  }
+  return once(PAD_NOTED_KEY, PAD_NOTE);
+}
+
+/** `text`, unless the machine keeps under `key` that it was said; seen, it is kept so. */
+function once(key: string, text: string): TitleNote | null {
   try {
     if (localStorage.getItem(key) !== null) return null;
   } catch {
     return null;
   }
   return {
-    text: FIRST_LAUNCH,
+    text,
     seen: () => {
       told = true;
       try {
@@ -126,8 +180,8 @@ function noteFor(): { text: string; seen: () => void } | null {
 /** What a Steam launch that cannot play Steam's copy tells the installer: what was wrong with it. */
 function steamNotice(launch: Extract<ReturnType<typeof steamLaunch>, { steam: true }>): string {
   if (launch.game === 'missing')
-    return `Steam lists Ultima V in ${launch.where}, but its folder is not there. Install it in Steam, then press Play again.`;
-  return 'Steam launched the game, but no Steam library holds Ultima V.';
+    return `Steam lists ${GAME_NAME} in ${launch.where}, but its folder is not there. Install it in Steam, then press Play again.`;
+  return `Steam launched the game, but no Steam library holds ${GAME_NAME}.`;
 }
 
 /**

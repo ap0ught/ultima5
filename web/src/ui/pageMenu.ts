@@ -8,7 +8,8 @@
  * (gamepad.ts) is not running then or is held off (screen.ts push): one reader at a time.
  */
 
-import { axesOf, buttonsOf, firstPad } from './pads.ts';
+import { Played, readAll } from './pads.ts';
+import { windowFocused } from './windowFocus.ts';
 
 export type Move = 'up' | 'down' | 'left' | 'right';
 export type Press = Move | 'a' | 'b';
@@ -148,12 +149,6 @@ export function padStep(state: PadState, pad: PadReading | null, now: number): P
   return out;
 }
 
-/** The first connected gamepad, read (as gamepad.ts takes the first). */
-function readPad(): PadReading | null {
-  const pad = firstPad();
-  return pad ? { buttons: buttonsOf(pad), axes: axesOf(pad) } : null;
-}
-
 /** The boxes up now, the last on top: only the top one answers. */
 const boxes: object[] = [];
 
@@ -246,11 +241,17 @@ export function driveMenu(root: HTMLElement, opts: MenuOptions): () => void {
   window.addEventListener('keydown', keydown, true);
   window.addEventListener('keyup', keyup, true);
 
-  const state = padStart(readPad());
+  // The gamepad played last (as gamepad.ts reads it: pads.ts Played), its sticks once at rest.
+  const played = new Played();
+  const state = padStart(readAll(played));
   let focused: Element | null = null;
   let polling = requestAnimationFrame(function poll(now) {
-    const presses = padStep(state, readPad(), now);
-    if (top()) presses.forEach(press);
+    // Read out of focus too, so a button held as the focus comes back is not taken for a press; but only answered
+    // with the focus - another window's the press (windowFocus.ts).
+    const presses = padStep(state, readAll(played), now);
+    if (!windowFocused())
+      state.stale = [...state.down]; // held as the focus comes back: let go, it is no press
+    else if (top()) presses.forEach(press);
     // The focus moved by the page itself (Choose again, the installer's question) is followed too: a window without
     // the focus tells it nothing of that.
     if (document.activeElement !== focused) {

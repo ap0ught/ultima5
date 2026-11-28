@@ -5,6 +5,7 @@ import { pauseMenu } from '../src/game/menu.ts';
 import { appQuit } from '../src/ui/platform.ts';
 import { journeyOnward } from '../src/game/run.ts';
 import { newGame } from './helpers.ts';
+import { Win } from '../src/game/frame.ts';
 
 /** The Pause menu (the ultima3 port's): what opens it, what it holds, and what left the command menu for it. */
 describe('the Pause menu', () => {
@@ -158,7 +159,7 @@ describe('the Pause menu', () => {
     expect(labels.at(-1)).toContain('Auto combat: Allies');
     expect(labels.at(-1)).toEqual(expect.arrayContaining(['Resume', 'Save game', 'Save and quit']));
 
-    const { commandMenu } = await import('../src/game/menu.ts');
+    const { commandMenu } = await import('../src/game/offers.ts');
     for (const where of ['town', 'combat'] as const) {
       g.commandPrompt = where;
       let offered: string[] = [];
@@ -236,7 +237,35 @@ describe('Party order, in the Pause menu', () => {
 });
 
 describe('the Pause menu, Gameplay and Settings', () => {
-  it('put Audio, Gameplay and Settings in Pause - the music and sound in Audio, the rules in Gameplay, the look in Settings', async () => {
+  it("lay the screen out again when Gameplay's Interface is changed in play: Retro's log two rows lower", async () => {
+    const { g, p } = newGame();
+    Object.assign(g.options, { input: 'controller', tileSet: 'standard', tiles: 'c64' });
+    g.inPlay = true;
+    const { relayout } = await import('../src/game/layout.ts');
+    await relayout(g); // Enhanced's windows to begin from
+    const top = (): number => (g.text as unknown as { windows: { top: number }[] }).windows[Win.messages].top;
+    expect(top()).toBe(9);
+    let switched = false;
+    p.next = () => {
+      const m = g.menuShown;
+      if (!m) return Pad.B;
+      if (m.title === 'Paused') return switched ? Pad.B : m.labels[m.at] === 'Gameplay' ? Pad.A : K.Down;
+      if (m.title === 'Gameplay') {
+        if (switched) return Pad.B;
+        if (m.labels[m.at].startsWith('Interface:')) {
+          switched = true;
+          return Pad.A;
+        }
+        return K.Down;
+      }
+      return Pad.B;
+    };
+    await pauseMenu(g);
+    expect(g.options.tileSet).toBe('original');
+    expect(top()).toBe(0xb);
+  });
+
+  it('put Audio, Gameplay, Appearance and Settings in Pause - the sound in Audio, the interface and rules in Gameplay, the look in Appearance', async () => {
     const { g, p } = newGame();
     g.options.input = 'controller';
     g.lastSource = 'keyboard';
@@ -246,30 +275,26 @@ describe('the Pause menu, Gameplay and Settings', () => {
       return Pad.B;
     };
     await pauseMenu(g);
-    expect(paused.slice(0, 6)).toEqual(['Resume', 'Auto combat: Off', 'Party order', 'Audio', 'Gameplay', 'Settings']);
+    expect(paused.slice(0, 7)).toEqual(['Resume', 'Auto combat: Off', 'Party order', 'Audio', 'Gameplay', 'Appearance', 'Settings']);
     expect(paused).not.toContain('Journal');
     expect(paused).not.toContain('Map');
-    const { audioLines, gameplayLines, settingLines } = await import('../src/game/menu.ts');
+    const { appearanceLines, audioLines, gameplayLines, settingLines } = await import('../src/game/menu.ts');
     const name = (l: { label: string }): string => l.label.replace(/:.*/, '');
     expect(audioLines(g).map((l) => l.label)).toEqual(['Back', 'Sound: Classical', 'Music level: 60%', 'Sound FX level: 80%']);
-    expect(gameplayLines(g).map(name)).toEqual(['Back', 'Input', 'Auto Pause', 'Rules', 'Snap attacks', 'Max input']);
-    expect(settingLines(g).map(name)).toEqual([
+    expect(gameplayLines(g).map(name)).toEqual([
       'Back',
-      'UX',
-      'Tiles',
-      'Outlines',
-      'Status letters',
+      'Interface',
+      'Input',
+      'Auto Pause',
+      'Rules',
+      'Snap attacks',
       'Snap targets',
-      'Dialog',
-      'Scanlines',
-      'Smooth motion',
-      'Battery saver',
-      'Export saved game',
-      'Import saved game',
-      'Ultima V SP',
+      'Max input',
     ]);
-    // At the title there is no Pause menu: Settings holds Audio and Gameplay.
-    expect(settingLines(g, true).map(name)).toEqual(expect.arrayContaining(['Audio', 'Gameplay']));
+    expect(appearanceLines(g).map(name)).toEqual(['Back', 'Look', 'Status letters', 'Font', 'Dialog', 'Scanlines', 'Smooth motion']);
+    expect(settingLines(g).map(name)).toEqual(['Back', 'Battery saver', 'Export saved game', 'Import saved game', 'Enhanced Edition']);
+    // At the title there is no Pause menu: Settings holds Audio, Gameplay and Appearance.
+    expect(settingLines(g, true).map(name)).toEqual(expect.arrayContaining(['Audio', 'Gameplay', 'Appearance']));
     // And not the saves', which are Manage Saves' there (characterMenu.ts).
     expect(settingLines(g, true).map(name)).not.toEqual(expect.arrayContaining(['Export saved game']));
     expect(
@@ -297,6 +322,31 @@ describe('the Pause menu, Gameplay and Settings', () => {
     expect(g.options.musicLevel).toBe(0);
     expect(applied.slice(0, 6)).toEqual([5, 4, 3, 2, 1, 0]); // heard at each step
     expect(applied.at(-1)).toBe(0);
+  });
+
+  it('steps a level a tenth with left and right, as with up and down: one press never runs it from Off to 100%', async () => {
+    for (const [line, level] of [
+      ['Music level', 'musicLevel'],
+      ['Sound FX level', 'effectsLevel'],
+    ] as const) {
+      const { g, p } = newGame();
+      g.options.input = 'controller';
+      g.options[level] = 0;
+      const dial = [K.Right, K.Right, K.Left, Pad.A];
+      let dialled = false;
+      p.next = () => {
+        const m = g.menuShown!;
+        if (m.title === line) {
+          dialled = true;
+          return dial.shift()!;
+        }
+        const want = m.labels.findIndex((l) => (m.title === 'Paused' ? l === 'Audio' : l.startsWith(line)));
+        if (!dialled && m.at !== want) return K.Down;
+        return dialled ? Pad.B : Pad.A;
+      };
+      await pauseMenu(g);
+      expect(g.options[level], line).toBe(1);
+    }
   });
 
   it("keeps the music paused under the Sound FX level's dial, the effects it plays heard, the menu held throughout", async () => {
@@ -374,9 +424,9 @@ describe('the scanlines', () => {
   it('are each UX’s own: off in Modern, on in PC (1988) until turned off', async () => {
     const { DEFAULTS } = await import('../src/game/settings.ts');
     expect([DEFAULTS.scanlines, DEFAULTS.pcScanlines]).toEqual([false, true]);
-    const { settingLines } = await import('../src/game/menu.ts');
+    const { appearanceLines } = await import('../src/game/menu.ts');
     const { g } = newGame();
-    const line = () => settingLines(g).find((l) => l.label.startsWith('Scanlines'))!;
+    const line = () => appearanceLines(g).find((l) => l.label.startsWith('Scanlines'))!;
     expect(line().label).toBe('Scanlines: Off');
     g.options.tileSet = 'original';
     expect(line().label).toBe('Scanlines: On');

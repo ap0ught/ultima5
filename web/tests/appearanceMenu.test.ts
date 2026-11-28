@@ -1,7 +1,18 @@
 // web/tests/appearanceMenu.test.ts
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_APPEARANCE } from '../src/game/appearance.ts';
-import { ABOVE, chooseAppearance, LARGE_AT, MIRROR_SQUARE, VALUE_WIDTH, VALUES, WORLD_SQUARE } from '../src/game/appearanceMenu.ts';
+import { type Appearance, DEFAULT_APPEARANCE, LADY } from '../src/game/appearance.ts';
+import {
+  ABOVE,
+  chooseAppearance,
+  chooseLook,
+  LARGE_AT,
+  MENU_SIDES,
+  MIRROR_SQUARE,
+  VALUE_WIDTH,
+  VALUES,
+  ultima5Mirror,
+  WORLD_SQUARE,
+} from '../src/game/appearanceMenu.ts';
 import { readBritannia, tileAt } from '../src/data/maps.ts';
 import { T } from '../src/game/tiles.ts';
 import { SCENE_MAP, VIEW_SCENE } from '../src/game/intro.ts';
@@ -208,6 +219,100 @@ describe('the Appearance screen', () => {
       expect(covers(x, y), `${x},${y}`).toBe(true);
     expect(Math.min(...large.map((l) => l.y))).toBeGreaterThan(-(under?.size ?? 0));
     expect(Math.max(...large.map((l) => l.y))).toBeLessThanOrEqual(ABOVE[3]);
+  });
+
+  it('draws a Lady Avatar as she is (a mage without the beard), and a Sir as he is', async () => {
+    for (const [gender, lady] of [
+      [LADY, true],
+      [0x0b, false],
+    ] as const) {
+      const { g, p } = setup();
+      g.s.members[0].gender = gender;
+      const given: (boolean | undefined)[] = [];
+      Object.assign(p.draw, { avatar: (_look: Appearance, l?: boolean) => given.push(l) });
+      p.keys.push(K.Right, Pad.B); // the mage, then B
+      await chooseAppearance(g, { ...DEFAULT_APPEARANCE });
+      expect(given.length).toBeGreaterThan(1);
+      expect(given.every((l) => l === lady)).toBe(true);
+    }
+  });
+
+  it('draws the scene a game gives it, in its place: its world, its scene in the walk, its name and its address', async () => {
+    const { g, p, tiles } = setup();
+    const calls: string[] = [];
+    const holes: unknown[] = [];
+    const avatars: [Appearance, boolean | undefined][] = [];
+    Object.assign(p.draw, {
+      chromeHole: (r: unknown) => holes.push(r),
+      avatar: (look: Appearance, lady?: boolean) => avatars.push([{ ...look }, lady]),
+    });
+    const scene = {
+      rect: [8, 104, 311, 183] as const,
+      world: () => calls.push('world'),
+      scene: (step: number) => calls.push(`scene ${step}`),
+      banner: (name: string) => calls.push(`banner ${name}`),
+      lady: () => true,
+    };
+    // The figure turned once (the mage), then B.
+    p.keys.push(K.Right, Pad.B);
+    expect(await chooseLook(g, { ...DEFAULT_APPEARANCE }, scene)).toBeNull();
+    expect(calls.filter((c) => c === 'world')).toHaveLength(1);
+    expect(calls.indexOf('world')).toBeLessThan(calls.findIndex((c) => c.startsWith('scene')));
+    expect(calls.filter((c) => c.startsWith('scene')).every((c) => /^scene [0-3]$/.test(c))).toBe(true);
+    expect(calls.filter((c) => c.startsWith('banner'))).toEqual(['banner The Mirror']);
+    expect(holes).toEqual([[8, 104, 311, 183], null]);
+    expect(avatars.every(([, lady]) => lady === true)).toBe(true);
+    expect(avatars.some(([look]) => look.figure === 1)).toBe(true);
+    expect(avatars[avatars.length - 1][0]).toEqual(DEFAULT_APPEARANCE); // given up: drawn as it was
+    expect(tiles).toEqual([]); // nothing of Ultima V's room
+    // In play, no name in a border.
+    calls.length = 0;
+    g.inPlay = true;
+    p.keys.push(Pad.B);
+    await chooseLook(g, { ...DEFAULT_APPEARANCE }, scene);
+    expect(calls.some((c) => c.startsWith('banner'))).toBe(false);
+  });
+
+  it('gives a scene that animates each pass of the wait for a key, with the step of the walk shown', async () => {
+    const { g, p } = setup();
+    const waits: number[] = [];
+    const steps: number[] = [];
+    const scene = {
+      rect: [8, 104, 311, 183] as const,
+      world: () => {},
+      scene: (step: number) => steps.push(step),
+      banner: () => {},
+      lady: () => false,
+      wait: (step: number) => waits.push(step),
+    };
+    const waitKey = p.waitKey.bind(p);
+    Object.assign(p, {
+      waitKey: async (idle: () => void | Promise<void>) => {
+        for (let i = 0; i < 9; i++) await idle();
+        return waitKey();
+      },
+    });
+    p.keys.push(Pad.B);
+    await chooseLook(g, { ...DEFAULT_APPEARANCE }, scene);
+    // Every pass, not every fourth (the walk's): the step given the one the scene was last drawn in.
+    expect(waits).toHaveLength(9);
+    expect(waits[0]).toBe(steps[0]);
+    expect(waits[8]).toBe(steps[steps.length - 1]);
+    // Ultima V's own mirror has none: its wait is as it was.
+    expect('wait' in ultima5Mirror(g)).toBe(false);
+  });
+
+  it('says where its box’s sides are, at the title and in play, for a game to draw beside it', async () => {
+    for (const inPlay of [false, true]) {
+      const { g, p } = setup();
+      g.inPlay = inPlay;
+      let frame: number[] = [];
+      Object.assign(p.draw, { chrome: (_on: boolean, _row: number, only?: number[]) => only && (frame = [...only]) });
+      Object.assign(p.draw, { chromeBox: (only: number[]) => (frame = [...only]) });
+      p.keys.push(Pad.B);
+      await chooseLook(g, { ...DEFAULT_APPEARANCE }, ultima5Mirror(g));
+      expect([frame[0], frame[2]]).toEqual([...MENU_SIDES]);
+    }
   });
 
   it('fits every value between its arrows with a space either side', () => {

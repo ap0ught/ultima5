@@ -60,6 +60,7 @@ import { isTrigger } from './targets.ts';
 import { T } from './tiles.ts';
 import { npcOfActor } from './town.ts';
 import { tileAt } from './world.ts';
+import { actor } from './actors.ts';
 
 const C = 0x43; // Cast
 const G = 0x47; // Get
@@ -129,7 +130,7 @@ export function foesAbout(g: Game, where: BumpPlace): boolean {
     return false;
   }
   for (let i = 1; i < 32; i++) {
-    const a = s.actors[i];
+    const a = actor(g, i);
     const t = a.tile;
     if (!t || a.z !== s.level || Math.abs(a.x - s.x) > 5 || Math.abs(a.y - s.y) > 5) continue;
     if (where === 'town' && friendly(g, i)) continue;
@@ -182,6 +183,12 @@ export const corpseBlocks = (actor: number): boolean => actor === CORPSE;
 /** Loot lying on a field: a chest a slain foe left, and what lay in one - gold, potions, scrolls, arms, food (0x01-0x0f). */
 export const isLoot = (actor: number): boolean => actor >= CHEST && actor <= 0x0f;
 
+/** Whether the fight's turn is a creature's on the party's side - summoned, or charmed to it - not a member's. */
+function creatureTurn(g: Game): boolean {
+  const c = g.s.combatTurn < 0x20 ? g.combat[g.s.combatTurn] : undefined;
+  return c !== undefined && (c.flags & (CF.Monster | CF.Player)) === CF.Monster;
+}
+
 /**
  * The command walking into (x, y) does: `actor` the actor's tile there (0 none) and `tile` the map's; 0 for none
  * ("Blocked!"), NOT_NOW where foes near keep it from being done (said). Two-step things remember the first bump on
@@ -197,6 +204,15 @@ export function bumpCommand(g: Game, where: BumpPlace, actor: number, tile: numb
   };
   // What lies about, left alone while foes are about (foesAbout).
   const busy = (): boolean => foesAbout(g, where);
+  // A creature on the party's side, its turn: only what it may do (combat.ts playerTurn) - push a barrel or a room's
+  // trigger, climb a fallen gargoyle's rocks; what is a member's to do (search, open, take, jimmy) is "Blocked!", and
+  // nothing begun on it - a chest's search not marked done by the creature's "Can't!", for a member's bump to open
+  // it unsearched, its trap sprung (chestStep).
+  if (where === 'combat' && creatureTurn(g)) {
+    if (actor !== 0) return 0;
+    if (PUSH.has(tile) || SEARCH_PUSH.has(tile) || isTrigger(g, x, y)) return busy() ? notNow(g, 'push') : P;
+    return tile === 0x4c ? K_ : 0;
+  }
   if (actor !== 0) {
     if (actor === CHEST) {
       if (settlement(g)) return L;

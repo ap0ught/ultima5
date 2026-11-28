@@ -10,9 +10,11 @@
  * offered only in development builds.
  */
 
+import { Relocate } from './relocate.ts';
 import * as modern from './modernKarma.ts';
 import { CF, Game } from './game.ts';
 import { Status } from './save.ts';
+import { actor } from './actors.ts';
 
 export interface Cheat {
   label: string;
@@ -36,12 +38,8 @@ export function chargeCheat(g: Game, cheat: Cheat): number {
   return modern.deed(g, 'deeds', -cheat.penalty, 'Honesty', undefined, true);
 }
 
-/** Thrown to move the party to another map: the main loop (run.ts) catches it and goes on from the new place. */
-export class Relocate extends Error {
-  constructor() {
-    super('relocate');
-  }
-}
+/** Thrown to move the party to another map (relocate.ts); re-exported for the cheats' callers. */
+export { Relocate };
 
 const cap = (v: number, n: number, max: number): number => Math.min(max, v + n);
 const members = (g: Game): number[] => Array.from({ length: g.s.partySize }, (_, i) => i);
@@ -99,15 +97,19 @@ export const CHEATS: Cheat[] = [
     penalty: 1,
     available: () => true,
     async apply(g) {
+      // In a fight the fallen rise on the field (combat.ts raiseInFight) - where they cannot, they stay fallen: whole
+      // on the list and dead on the field, they were skipped, walked over, and alive once the rest fell (issue #40).
+      const raise = g.s.mapId > 0x7f ? (await import('./combat.ts')).raiseInFight : null;
       for (const m of members(g)) {
         const p = g.s.members[m];
+        if (p.status === Status.Dead && raise && !raise(g, m)) continue;
         p.status = Status.Good;
         p.hp = p.maxHp;
         p.mp = fullMp(g, m);
       }
       // In a fight, a sleep or a charm is the fighter's as well as the member's (combat.ts CF): woken, and the charm
       // broken, as the Awaken potion and An Ex Xen do, or the member whole again would still sleep, or fight for
-      // the foe. (One fallen in the fight stays fallen until it is over.)
+      // the foe.
       if (g.s.mapId > 0x7f) {
         const { released, wake } = await import('./combat.ts');
         g.combat.forEach((c, i) => {
@@ -236,7 +238,7 @@ export async function slayAll(g: Game): Promise<number> {
     if ((c.flags & CF.Dead) === 0) {
       c.flags = CF.Dead;
       c.hp = 0;
-      const a = g.s.actors[c.actor];
+      const a = actor(g, c.actor);
       a.tile = a.anim = 0;
     }
     slain++;

@@ -289,24 +289,40 @@ export function setProse(texts: string[], lit: Uint8Array, measure: Measure): Ru
 }
 
 /**
- * The gypsy's bowls' columns (EGA pixels), left and right: the answers are set under them, each centred on its
- * brazier (the braziers' rims span 35-97 and 219-281: centres 66 and 250), as wide as the screen's edge allows.
+ * Where a game's choice is set (EGA pixels): each answer's column, left and right, and the band they go in (its top
+ * and bottom); the question's box (left, top, right, bottom); and the band the screen clears before setting them.
  */
-export const CHOICE_COLUMNS: [number, number][] = [
-  [6, 126],
-  [190, 310],
-];
-/** The band under the bowls the answers go in (EGA pixels). */
-const CHOICE_TOP = 150;
-const CHOICE_BOTTOM = 197;
+export interface ChoiceLayout {
+  readonly columns: readonly [readonly [number, number], readonly [number, number]];
+  readonly answers: readonly [number, number];
+  readonly question: readonly [number, number, number, number];
+  readonly clear: readonly [number, number, number, number];
+  /**
+   * Where the question and the answers share one band, the question above (Ultima IV's): the rows the question's box
+   * may end on, first to last (EGA pixels, inclusive), the answers' band beginning on the row after. The one taken is
+   * that which sets all at the largest size - of those, the question's box the shortest. Without one, `question` and
+   * `answers` as they are (Ultima V's); with one, they are where all are set at the smallest size where nothing fits.
+   */
+  readonly split?: readonly [number, number];
+}
+
 /**
- * The column between the bowls' smoke the question goes in, and its band above the Avatar (EGA pixels): a little
- * wider than the gap between the smoke, its dark panel just over the smoke's inner edges (the port's).
+ * Ultima V's gypsy: the answers under the bowls, each centred on its brazier (the braziers' rims span 35-97 and
+ * 219-281: centres 66 and 250), as wide as the screen's edge allows, in the band under the bowls; the question in the
+ * column between the bowls' smoke, above the Avatar - a little wider than the gap between the smoke, its dark panel
+ * just over the smoke's inner edges (the port's); the band from the bowls down cleared first.
  */
-const QUESTION_LEFT = 106;
-const QUESTION_RIGHT = 214;
-const QUESTION_TOP = 4;
-const QUESTION_BOTTOM = 104;
+export const ULTIMA5_CHOICE: ChoiceLayout = {
+  columns: [
+    [6, 126],
+    [190, 310],
+  ],
+  answers: [150, 197],
+  question: [106, 4, 214, 104],
+  clear: [0, 149, 319, 199],
+};
+/** Ultima V's gypsy's bowls' columns (EGA pixels), left and right: ULTIMA5_CHOICE's. */
+export const CHOICE_COLUMNS: [number, number][] = ULTIMA5_CHOICE.columns.map(([a, b]): [number, number] => [a, b]);
 /** The panel's margin about the question's lines (EGA pixels). */
 const PANEL_MARGIN = 3;
 /** The largest the choices are set in the game's lettering, and the smallest before they give up (colour page pixels). */
@@ -333,22 +349,33 @@ const trailing = (t: string): string => (/[.?!:]$/.test(t.trimEnd()) ? t : `${t.
 const answer = (t: string): string => t.replace(/[\s?;,.]+$/, '').replace(/^./, (c) => c.toUpperCase());
 
 /**
- * The gypsy's question as the Standard look sets it, in the game's own lettering: the question in the column between
- * the bowls, above the Avatar, on a dark panel over the smoke's inner edges; and each answer centred under its bowl -
- * grey, or white for the one the Avatar stands at (`lit`: 0 the left, 1 the right, -1 neither) - all at the one
- * size, the largest at which each fits its band.
+ * The gypsy's question as the Standard look sets it, in the game's own lettering, where the game's `layout` puts it
+ * (Ultima V's, ULTIMA5_CHOICE: the question in the column between the bowls, above the Avatar, on a dark panel over
+ * the smoke's inner edges; each answer under its bowl): the question in its box on a dark panel, each answer centred
+ * in its column - grey, or white for the one chosen (`lit`: 0 the left, 1 the right, -1 neither) - all at the one
+ * size, the largest at which each fits its band (where the layout has a split, the bands divided as fits it best).
  */
-export function setChoice(question: string, left: string, right: string, lit: number, measure: Measure): Run[] {
+export function setChoice(question: string, left: string, right: string, lit: number, measure: Measure, layout: ChoiceLayout): Run[] {
+  const columns = layout.columns;
+  const CHOICE_BOTTOM = layout.answers[1];
+  const [QUESTION_LEFT, QUESTION_TOP, QUESTION_RIGHT] = layout.question;
   const answers = [left, right].map((t) => ({ indent: false, words: words(answer(t)) }));
   const q = { indent: false, words: words(trailing(question)) };
+  // The question's box's last row and the answers' band's first: the layout's own, or each its split allows.
+  const nominal: [number, number] = [layout.question[3], layout.answers[0]];
+  const splits: [number, number][] = [];
+  if (layout.split) for (let b = layout.split[0]; b <= layout.split[1]; b++) splits.push([b, b + 1]);
+  else splits.push(nominal);
   for (let size = CHOICE_LARGEST; ; size--) {
     const lh = size * LEADING;
-    const cols = answers.map((a, i) => balanced(measure, size, a, (CHOICE_COLUMNS[i][1] - CHOICE_COLUMNS[i][0]) * K, 'mono'));
+    const cols = answers.map((a, i) => balanced(measure, size, a, (columns[i][1] - columns[i][0]) * K, 'mono'));
     const ql = balanced(measure, size, q, (QUESTION_RIGHT - QUESTION_LEFT - 2 * PANEL_MARGIN) * K, 'mono');
     const answerLines = Math.max(...cols.map((c) => c.length));
-    const fits =
-      answerLines * lh <= (CHOICE_BOTTOM - CHOICE_TOP) * K && ql.length * lh <= (QUESTION_BOTTOM - QUESTION_TOP - 2 * PANEL_MARGIN) * K;
-    if (!fits && size > CHOICE_SMALLEST) continue;
+    const fit = splits.find(
+      ([qb, at]) => answerLines * lh <= (CHOICE_BOTTOM - at) * K && ql.length * lh <= (qb - QUESTION_TOP - 2 * PANEL_MARGIN) * K,
+    );
+    if (!fit && size > CHOICE_SMALLEST) continue;
+    const [QUESTION_BOTTOM, CHOICE_TOP] = fit ?? nominal;
     const runs: Run[] = [];
     const centred = (text: string, c1: number, c2: number, y: number, colour: number): void => {
       const w = measure(text, size, 'mono');
@@ -373,9 +400,7 @@ export function setChoice(question: string, left: string, right: string, lit: nu
     // Each answer under its bowl, at the top of its band.
     const top = CHOICE_TOP * K;
     cols.forEach((lines, i) =>
-      lines.forEach((ln, j) =>
-        centred(ln.pieces.join(' '), CHOICE_COLUMNS[i][0], CHOICE_COLUMNS[i][1], top + j * lh + size, lit === i ? WHITE : GREY),
-      ),
+      lines.forEach((ln, j) => centred(ln.pieces.join(' '), columns[i][0], columns[i][1], top + j * lh + size, lit === i ? WHITE : GREY)),
     );
     return runs;
   }

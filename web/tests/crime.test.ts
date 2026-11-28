@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { freeActor } from '../src/game/actors.ts';
+import { actor, freeActor, party } from '../src/game/actors.ts';
 import type { Game } from '../src/game/game.ts';
 import { K } from '../src/game/io.ts';
 import { moveNpcs, placeNpcs, putNpc, scheduleSlot } from '../src/game/npc.ts';
 import { journeyOnward } from '../src/game/run.ts';
 import { T } from '../src/game/tiles.ts';
-import { attackInTown, callGuards, enterTown, npcKilled, setNpcKilled, townLoop } from '../src/game/town.ts';
+import { attackInTown, callGuards, enterTown, JAILED, npcKilled, setNpcKilled, townLoop } from '../src/game/town.ts';
+import { Fog, type FogData } from '../src/game/fog.ts';
 import { setTileAt } from '../src/game/world.ts';
 import { fighter, keys, newGame } from './helpers.ts';
 import type { FakePlatform } from './helpers.ts';
@@ -128,7 +129,7 @@ describe('crime and the people of a town', () => {
     const karma = s.karma;
     Object.assign(s, { x: 9, y: 8 });
     const slot = freeActor(g);
-    Object.assign(s.actors[slot], { tile: 0xd8, anim: 0xd8, x: s.x + 1, y: s.y, z: 0 });
+    Object.assign(actor(g, slot), { tile: 0xd8, anim: 0xd8, x: s.x + 1, y: s.y, z: 0 });
     p.keys.push(...keys(K.Right));
     await attackInTown(g);
     expect(s.karma).toBe(karma);
@@ -141,7 +142,7 @@ describe('crime and the people of a town', () => {
     const karma = s.karma;
     Object.assign(s, { x: 9, y: 8 });
     const slot = freeActor(g);
-    Object.assign(s.actors[slot], { tile: 0xa0, anim: 0xa0, x: s.x + 1, y: s.y, z: 0 });
+    Object.assign(actor(g, slot), { tile: 0xa0, anim: 0xa0, x: s.x + 1, y: s.y, z: 0 });
     p.keys.push(...keys(K.Right));
     await attackInTown(g);
     expect(s.karma).toBe(karma);
@@ -176,6 +177,32 @@ describe('crime and the people of a town', () => {
     expect(s.hour).toBe(8);
     expect(s.keys).toBe(0);
     expect(s.level).toBe(0);
+  });
+
+  it('says, the first time, that the party wakes it knows not where; and kept in the save', async () => {
+    const { g, p } = await britain();
+    callGuards(g);
+    besideParty(g, 9);
+    p.keys.push(...keys(' ', 'Y'));
+    await play(g);
+    const said = p.log.replace(/\s+/g, ' ');
+    expect(said).toContain('You are knocked out and awaken in an unknown location...');
+    expect(said).not.toContain('Yew jail again');
+    expect(g.s.mapId).toBe(4);
+    // Kept with the game (issue #43): a game saved and taken up again knows the jail.
+    expect(Fog.decode(JSON.parse(JSON.stringify(g.fog.encode())) as FogData).named.has(JAILED)).toBe(true);
+  });
+
+  it('says, every time after, that the party is in the Yew jail again', async () => {
+    const { g, p } = await britain();
+    g.fog.named.add(JAILED); // jailed before
+    callGuards(g);
+    besideParty(g, 9);
+    p.keys.push(...keys(' ', 'Y'));
+    await play(g);
+    const said = p.log.replace(/\s+/g, ' ');
+    expect(said).toContain('You find yourself in the Yew jail again...');
+    expect(said).not.toContain('unknown location');
   });
 
   it('turns to a fight when the party will not come quietly', async () => {
@@ -229,8 +256,8 @@ describe('the people of a town', () => {
     const me = s.npcs[npc];
     const goal = { x: s.schedules[npc].x(2), y: s.schedules[npc].y(2) };
     Object.assign(s, { x: 29, y: 28 });
-    s.actors[0].x = s.x;
-    s.actors[0].y = s.y;
+    party(g).x = s.x;
+    party(g).y = s.y;
     expect([me.x, me.y]).not.toEqual([goal.x, goal.y]);
     let turns = 0;
     let there = false;
@@ -239,8 +266,8 @@ describe('the people of a town', () => {
       moveNpcs(g, 18);
       expect(Math.abs(me.x - x) + Math.abs(me.y - y)).toBeLessThanOrEqual(1);
       expect(walkable(g, me.x, me.y)).toBe(true);
-      expect(s.actors[me.actor].x).toBe(me.x);
-      expect(s.actors[me.actor].y).toBe(me.y);
+      expect(actor(g, me.actor).x).toBe(me.x);
+      expect(actor(g, me.actor).y).toBe(me.y);
       there = me.x === goal.x && me.y === goal.y && me.f0 === 1;
     }
     expect(there).toBe(true);
@@ -253,8 +280,8 @@ describe('the people of a town', () => {
     const { g } = await britain();
     const s = g.s;
     Object.assign(s, { x: 29, y: 28 });
-    s.actors[0].x = s.x;
-    s.actors[0].y = s.y;
+    party(g).x = s.x;
+    party(g).y = s.y;
     const here = (): Map<number, number> => {
       const at = new Map<number, number>();
       for (let i = 1; i < 32; i++) {
@@ -287,8 +314,8 @@ describe('the people of a town', () => {
     callGuards(g);
     const guard = s.npcs[9];
     Object.assign(s, { x: 8, y: 5 });
-    s.actors[0].x = s.x;
-    s.actors[0].y = s.y;
+    party(g).x = s.x;
+    party(g).y = s.y;
     const far = Math.abs(guard.x - s.x) + Math.abs(guard.y - s.y);
     expect(far).toBeGreaterThan(2);
     let d = far;
@@ -312,8 +339,8 @@ describe('the people of a town', () => {
     const me = s.npcs[npc];
     for (let k = 0; k < 3; k++) s.schedules[npc].setType(k, 3);
     for (let k = 0; k < 4; k++) s.schedules[npc].setTime(k, 0);
-    s.actors[0].x = s.x;
-    s.actors[0].y = s.y;
+    party(g).x = s.x;
+    party(g).y = s.y;
     moveNpcs(g, 12);
     expect(Math.abs(me.x - s.x) + Math.abs(me.y - s.y)).toBeGreaterThan(1);
     expect(s.d65be).toBe(0);

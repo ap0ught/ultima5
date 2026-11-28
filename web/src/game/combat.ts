@@ -14,15 +14,16 @@
  */
 
 import * as modern from './modernKarma.ts';
-import { canEnter, freeActor, setActor } from './actors.ts';
+import { actor, canEnter, copyActorTable, freeActor, party, restoreActorTable, setActor } from './actors.ts';
 import { reveal, sleepTicks } from './effects.ts';
+import { endSolo, soloHurt, soloOn, startSolo } from './solo.ts';
 import { borderTitle, clearBorderTitle, commandPrompt, drawVitals, invertMember, markTurn, turnColour, updateFrame } from './frame.ts';
 import { liftDungeonMap } from './dungeonMap.ts';
 import { CF, Game } from './game.ts';
 import { bumpCommand, corpseBlocks, foesAbout, isLoot, NOT_NOW } from './bumpAct.ts';
-import { bumpInto, getChar, getCharYN, getCommandKey, getHours, queueKeys, selectDirection, upOrDown } from './input.ts';
+import { bumpInto, getChar, getCharYN, getCommandKey, getHours, heedAutoKeys, queueKeys, selectDirection, upOrDown } from './input.ts';
 import { restOutcome, restTimer } from './rest.ts';
-import { K, Pad } from './io.ts';
+import { K, Pad, SOLO, SOLO_OFF } from './io.ts';
 import { earnedLevel, Status } from './save.ts';
 import { gameDay, passTime } from './time.ts';
 import {
@@ -50,6 +51,8 @@ import { putAside } from './speech.ts';
 import { devMode } from '../devMode.ts';
 import { ammoHeld, spendOne } from './ammo.ts';
 import { shortArmNames } from './armNames.ts';
+import { fieldWon, onMonsterSide } from './turn.ts';
+import { leaveVehicle } from './objectStores.ts';
 
 /** Enemy flags (u5d macros.h ENEMY_FLAG_*). */
 export const EF = {
@@ -87,21 +90,13 @@ export function enemy(
 export const enemyFlags = (g: Game, kind: number): number => g.data.words(0x153c + kind * 2, 1)[0];
 const creatureName = (g: Game, kind: number): string => g.data.table(0x1856, 0x30)[kind] ?? '';
 
+/** How far creature kind `kind` strikes, 1 a neighbour: its blow, or what it throws, spits or breathes (attackWith). */
+export const creatureReach = (g: Game, kind: number): number => Math.max(1, g.data.bytes(0x159c, 0x30)[kind] ?? 1);
+
 // --- Who's who -----------------------------------------------------------------------------
 
-/** ULTIMA_5646: is combatant `i` on the monsters' side now (a charmed player is, a charmed monster is not). */
-export function onMonsterSide(g: Game, i: number): boolean {
-  const c = g.combat[i];
-  if (c.flags & CF.Dead) return false;
-  if (c.flags & CF.Player) {
-    const member = g.s.members[c.who];
-    // A stale combat slot can briefly outlive the party member it referenced while leaving combat.
-    if (!member) return true;
-    if (c.who !== 0 && member.name[4] === 'j') return true;
-    return (c.flags & CF.Charmed) !== 0;
-  }
-  return (c.flags & CF.Charmed) === 0;
-}
+// onMonsterSide (ULTIMA_5646) lives in turn.ts, with the fight's other light questions; here for the fight's own use.
+export { onMonsterSide } from './turn.ts';
 
 /** COMSUBS_0094. */
 export function sayName(g: Game, i: number): void {
@@ -110,6 +105,12 @@ export function sayName(g: Game, i: number): void {
   // named the empty slot's kind, the first - "Mage killed!" for an insect swarm or a gargoyle.
   if (c.flags === 0 && g.gone.has(i)) return g.print(creatureName(g, g.gone.get(i)!));
   g.print(c.flags & CF.Player ? g.s.members[c.who].name : creatureName(g, c.who));
+}
+
+/** Something landed on combatant `i` - `how`: hit, asleep, poisoned, charmed: Solo Mode, if on, ends (solo.ts). */
+function soloStruck(g: Game, i: number, how: string): void {
+  const c = g.combat[i];
+  soloHurt(g, c.flags & CF.Player ? g.s.members[c.who].name : creatureName(g, c.who), how);
 }
 
 /** ULTIMA_6d82. */
@@ -134,9 +135,8 @@ export function arenaFree(g: Game, tile: number, x: number, y: number): boolean 
   if (x > 0xa || y > 0xa || x < 0 || y < 0) return true;
   const t = tileAt(g, x, y);
   if (!canEnter(g, tile, t) || t === 0xff) return false;
-  const s = g.s;
   for (let i = 0; i < 0x20; i++) {
-    const a = s.actors[i];
+    const a = actor(g, i);
     if (a.x === x && a.y === y) {
       const k = a.tile;
       if (k === 0xeb) return false;
@@ -148,7 +148,7 @@ export function arenaFree(g: Game, tile: number, x: number, y: number): boolean 
     } else if (g.combat[i].x === x && g.combat[i].y === y) {
       const f = g.combat[i].flags;
       if ((f & (CF.Dead | CF.F4)) === 0 && f === 0) return false;
-      if (s.actors[i].anim !== 0 && f === 8) return false;
+      if (actor(g, i).anim !== 0 && f === 8) return false;
     }
   }
   return true;
@@ -157,7 +157,7 @@ export function arenaFree(g: Game, tile: number, x: number, y: number): boolean 
 /** ULTIMA_3564: the burst on a combatant (a member's line flashes too). */
 export async function hitFlash(g: Game, i: number, magic = false): Promise<void> {
   const c = g.combat[i];
-  const a = g.s.actors[c.actor];
+  const a = actor(g, c.actor);
   // The Standard look's hit, the ultima3 port's: a burst over the one hit that grows over three frames - red for a
   // blow or a missile, blue for magic - and the sound unwaited.
   if (g.options.tileSet === 'standard' && g.draw.burst) {
@@ -227,22 +227,22 @@ export function placeCombatant(g: Game, what: number, kind: 0 | 1 | 2, x: number
   if (slot > -1 || kind === 2) {
     let a = 0;
     for (; a < 0x20; a++) {
-      const actor = s.actors[a];
-      if (actor.tile !== 0) continue;
+      const rec = actor(g, a);
+      if (rec.tile !== 0) continue;
       if (kind === 0 && c) {
         c.actor = a;
-        actor.anim = actor.tile = (what * 4 + 0x40) & 0xff;
+        rec.anim = rec.tile = (what * 4 + 0x40) & 0xff;
       }
       if (kind === 1 && c) c.actor = a;
       if (kind === 2) {
-        actor.anim = actor.tile = what;
+        rec.anim = rec.tile = what;
         slot = a;
       }
-      actor.x = x;
-      actor.y = y;
-      actor.z = z;
-      actor.b7 = 0xff;
-      actor.b5 = kind === 0 && c ? c.hp : what;
+      rec.x = x;
+      rec.y = y;
+      rec.z = z;
+      rec.b7 = 0xff;
+      rec.b5 = kind === 0 && c ? c.hp : what;
       if (kind !== 2 && c) c.actor = a;
       break;
     }
@@ -257,7 +257,7 @@ export function placeCombatant(g: Game, what: number, kind: 0 | 1 | 2, x: number
     slot = -1;
   }
   if (slot >= 0) {
-    for (const cc of g.combat) if (s.actors[cc.actor].b7 === slot) s.actors[cc.actor].b7 = 0xff;
+    for (const cc of g.combat) if (actor(g, cc.actor).b7 === slot) actor(g, cc.actor).b7 = 0xff;
   }
   // Whoever had the slot's last holder for their snap target has a new foe there, not it (snapTarget).
   g.snapMemory = g.snapMemory.map((m) => (m === slot ? -1 : m));
@@ -270,7 +270,7 @@ function ringTurn(g: Game, i: number): void {
   if ((c.flags & CF.Player) === 0 || (c.flags & (CF.Dead | CF.Asleep)) !== 0) return;
   const ring = g.s.members[c.who].equips[4];
   if (ring === 0x2a) {
-    g.s.actors[c.actor].anim = 0x1d;
+    actor(g, c.actor).anim = 0x1d;
     c.flags |= CF.Invisible;
   } else if (ring === 0x2c) {
     // The original passes a member where the whole party is meant: the ring heals everyone a little, now and then.
@@ -291,9 +291,9 @@ export function wake(g: Game, i: number): void {
   if (c.flags & CF.Asleep) {
     if (c.flags & CF.Player) {
       s.members[c.who].status = Status.Good;
-      s.actors[c.actor].anim = c.flags & CF.Invisible ? 0x1d : s.actors[c.actor].tile;
+      actor(g, c.actor).anim = c.flags & CF.Invisible ? 0x1d : actor(g, c.actor).tile;
     } else {
-      s.actors[c.actor].b6 = 0;
+      actor(g, c.actor).b6 = 0;
     }
     c.flags &= ~CF.Asleep;
   }
@@ -304,11 +304,12 @@ export function wake(g: Game, i: number): void {
 export function putToSleep(g: Game, i: number): void {
   const c = g.combat[i];
   const s = g.s;
+  if (!(c.flags & CF.Dead) && !(c.flags & CF.Player && s.members[c.who].status === Status.Dead)) soloStruck(g, i, 'asleep');
   if (c.flags & CF.Player) {
     if (s.members[c.who].status === Status.Dead) return;
     s.members[c.who].status = Status.Sleeping;
     c.flags |= CF.Asleep;
-    s.actors[c.actor].anim = 0x1e;
+    actor(g, c.actor).anim = 0x1e;
     if (i === s.activeMember) s.activeMember = 0xff;
     s.d58a2 = 4;
     drawVitals(g);
@@ -316,7 +317,7 @@ export function putToSleep(g: Game, i: number): void {
   } else {
     c.flags |= CF.Asleep;
     s.d58a2 = 4;
-    s.actors[c.actor].b6 = 0xff;
+    actor(g, c.actor).b6 = 0xff;
     updateFrame(g);
   }
 }
@@ -343,12 +344,83 @@ export function armourClass(g: Game, m: number): number {
   return n;
 }
 
+/** ULTIMA_6936's figures: a member's on the arena, by class letter (a fighter's for any other). */
+const FIGHTER_TILES: Record<number, number> = {
+  0x41: 0x4c,
+  0x46: 0x48,
+  0x50: 0x48,
+  0x52: 0x48,
+  0x44: 0x40,
+  0x4d: 0x40,
+  0x42: 0x44,
+  0x53: 0x44,
+  0x54: 0x44,
+};
+const fighterTile = (cls: number): number => FIGHTER_TILES[cls] ?? 0x48;
+
+/**
+ * The nearest square on the arena to (x, y) a member could stand on, nobody standing there (the square itself first,
+ * then each ring out); null if there is none.
+ */
+function freeSquareNear(g: Game, tile: number, x: number, y: number): { x: number; y: number } | null {
+  for (let r = 0; r <= 10; r++)
+    for (let dy = -r; dy <= r; dy++)
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
+        const [nx, ny] = [x + dx, y + dy];
+        if (nx < 0 || ny < 0 || nx > 0xa || ny > 0xa) continue;
+        if (arenaFree(g, tile, nx, ny) && combatantAt(g, nx, ny) < 0) return { x: nx, y: ny };
+      }
+  return null;
+}
+
+/**
+ * Member `m`, dead, back on its feet in this fight (the port's, for Full restore: cheats.ts): one fallen in it rises
+ * where it fell - or, a foe standing there, on the nearest square free - and one dead before it began is placed
+ * beside the first of the party standing. Its turns come again from now. False, nothing changed, where there is no
+ * square to stand on or no figure free to draw it: it stays dead, rather than whole on the list and nowhere on the
+ * field (issue #40). The member's own status is the caller's to set.
+ */
+export function raiseInFight(g: Game, m: number): boolean {
+  const s = g.s;
+  const p = s.members[m];
+  const tile = fighterTile(p.cls);
+  const i = g.combat.findIndex((c) => (c.flags & CF.Player) !== 0 && c.who === m);
+  if (i >= 0) {
+    const c = g.combat[i];
+    const at = freeSquareNear(g, tile, c.x, c.y);
+    if (!at) return false;
+    c.flags = CF.Player;
+    c.dex = p.dex;
+    c.timer = 36 - c.dex;
+    Object.assign(c, at);
+    const a = actor(g, c.actor);
+    Object.assign(a, at);
+    a.tile = a.anim = tile;
+    a.b7 = 0xff;
+    return true;
+  }
+  const by = g.combat.find((c) => (c.flags & (CF.Player | CF.Dead)) === CF.Player);
+  const at = by ? freeSquareNear(g, tile, by.x, by.y) : freeSquareNear(g, tile, 5, 5);
+  if (!at) return false;
+  // Placed as the party is (placeParty), the member taken for alive for the while: placeCombatant passes over the dead.
+  const was = p.status;
+  p.status = Status.Good;
+  const j = placeCombatant(g, m, 1, at.x, at.y, s.level);
+  p.status = was;
+  if (j < 0) return false;
+  const a = actor(g, g.combat[j].actor);
+  a.b7 = 0xff;
+  a.tile = a.anim = tile;
+  return true;
+}
+
 /** ULTIMA_6936: the party onto the arena (a ring may vanish as they go), and a moongate's guardian. */
 export async function placeParty(g: Game): Promise<void> {
   liftDungeonMap(g); // a fight's log is the whole log
   const s = g.s;
   for (let i = 0; i < 0x20; i++) {
-    const a = s.actors[i];
+    const a = actor(g, i);
     a.y = a.z = a.b5 = a.tile = a.anim = a.x = a.b6 = 0;
     g.combat[i].clear();
   }
@@ -356,17 +428,6 @@ export async function placeParty(g: Game): Promise<void> {
   const ys = g.combatMap.subarray(3 * 32 + 17, 3 * 32 + 23);
   const px = [...xs];
   const py = [...ys];
-  const classTiles: Record<number, number> = {
-    0x41: 0x4c,
-    0x46: 0x48,
-    0x50: 0x48,
-    0x52: 0x48,
-    0x44: 0x40,
-    0x4d: 0x40,
-    0x42: 0x44,
-    0x53: 0x44,
-    0x54: 0x44,
-  };
   let ring = 0;
   for (let m = 0; m < s.partySize; m++) {
     const p = s.members[m];
@@ -383,16 +444,16 @@ export async function placeParty(g: Game): Promise<void> {
     }
     const i = placeCombatant(g, m, 1, px[m], py[m], s.level);
     if (i < 0) continue;
-    const a = s.actors[g.combat[i].actor];
+    const a = actor(g, g.combat[i].actor);
     a.b7 = 0xff;
-    a.tile = classTiles[p.cls] ?? 0x48;
+    a.tile = fighterTile(p.cls);
     a.anim = a.tile;
     if (p.status === Status.Sleeping) putToSleep(g, i);
     else ringTurn(g, i);
   }
   if (g.combatMap[5 * 32 + 5] === 0xdc) {
     const i = placeCombatant(g, 1, 2, 5, 5, s.level);
-    s.actors[i].b5 = s.level * 3 + 7;
+    actor(g, i).b5 = s.level * 3 + 7;
     g.combatMap[5 * 32 + 5] = g.bb15;
   }
 }
@@ -445,6 +506,8 @@ async function prepareCombat(g: Game, flags: number, kindIn: number): Promise<vo
  * creature summoned to the party's side, and the Chaos Sword's wielder, shake nothing off.
  */
 export function charm(g: Game, i: number, by: number | 'bound'): void {
+  // Solo Mode ends at a charm landing (solo.ts) - not at a creature the party summons, theirs for good.
+  if (by !== 'bound' || g.combat[i].flags & CF.Player) soloStruck(g, i, 'charmed');
   g.combat[i].flags |= CF.Charmed;
   g.charmedBy.set(i, by);
 }
@@ -525,7 +588,7 @@ export async function castOut(g: Game): Promise<void> {
     g.printChar('\n');
     g.print(`The daemon is cast out of ${s.members[c.who].name}!\n`);
     if (!g.soundOff) void g.sound.pulse(0xac8, 1, 5000, 1000, 0xf);
-    const a = s.actors[g.combat[d].actor];
+    const a = actor(g, g.combat[d].actor);
     a.tile = a.anim = 0x16;
     await reveal(g, 0x1d8, s.dx, s.dy);
     a.tile = a.anim = 0xd8;
@@ -542,7 +605,7 @@ function resists(g: Game, attacker: number, target: number, spell: number): bool
 
 /** COMSUBS_0056: fields fade now and then. */
 function fadeFields(g: Game): void {
-  for (let i = 0; i < 0x20; i++) if ((g.s.actors[i].tile & 0xfc) === 0xe8 && g.random(0, 0xff) < 0x10) removeCombatant(g, i + 1);
+  for (let i = 0; i < 0x20; i++) if ((actor(g, i).tile & 0xfc) === 0xe8 && g.random(0, 0xff) < 0x10) removeCombatant(g, i + 1);
 }
 
 /** COMSUBS_00f4: a monster's magic instead of a move: charm, vanish or reappear, summon a daemon. True if it acted. */
@@ -578,7 +641,7 @@ export async function monsterMagic(g: Game, i: number): Promise<boolean> {
   if (flags & EF.Disappear && g.random(0, 0xff) < 0x20) {
     g.printChar('\n');
     sayName(g, i);
-    const a = s.actors[c.actor];
+    const a = actor(g, c.actor);
     if (a.anim === 0) {
       g.say(0x99c2); // " reappears!"
       c.flags &= ~CF.Invisible;
@@ -601,7 +664,7 @@ export async function monsterMagic(g: Game, i: number): Promise<boolean> {
         sayName(g, i);
         g.say(0x99dc); // " gates in a daemon!\n"
         if (!g.soundOff) void g.sound.pulse(0xac8, 1, 5000, 1000, 0xf);
-        const a = s.actors[g.combat[d].actor];
+        const a = actor(g, g.combat[d].actor);
         a.tile = a.anim = 0x16;
         await reveal(g, 0x1d8, s.dx, s.dy);
         a.tile = a.anim = 0xd8;
@@ -664,7 +727,7 @@ function nearestFoe(g: Game, i: number): number {
 /** SJOG_20d8: is (x, y) blocked for combatant `i` (off the arena too, unless it is fleeing). */
 function blockedFor(g: Game, x: number, y: number, i: number): boolean {
   const c = g.combat[i];
-  if (inArena(x, y)) return !arenaFree(g, g.s.actors[c.actor].tile, x, y);
+  if (inArena(x, y)) return !arenaFree(g, actor(g, c.actor).tile, x, y);
   return (c.flags & CF.F2) === 0;
 }
 
@@ -707,10 +770,10 @@ function monsterMove(g: Game, i: number): boolean {
     g.regalia !== 0x1c &&
     (boxedIn(g, i) || g.rng.upTo(3) !== 3) &&
     randomSquare(g) &&
-    arenaFree(g, s.actors[c.actor].tile, s.dx, s.dy)
+    arenaFree(g, actor(g, c.actor).tile, s.dx, s.dy)
   ) {
-    s.actors[c.actor].x = c.x = s.dx;
-    s.actors[c.actor].y = c.y = s.dy;
+    actor(g, c.actor).x = c.x = s.dx;
+    actor(g, c.actor).y = c.y = s.dy;
     g.print(creatureName(g, c.who));
     g.say(0x6f0c); // " teleports!\n"
     moved++;
@@ -741,9 +804,9 @@ function monsterMove(g: Game, i: number): boolean {
     }
     if (how !== 0) {
       c.x += s.dx;
-      s.actors[c.actor].x = c.x;
+      actor(g, c.actor).x = c.x;
       c.y += s.dy;
-      s.actors[c.actor].y = c.y;
+      actor(g, c.actor).y = c.y;
       moved = 1;
       if (!inArena(c.x, c.y)) s.d58a2 = 0x10;
     }
@@ -794,9 +857,9 @@ async function monsterAttacks(g: Game, i: number): Promise<boolean> {
   if ((tc.flags & CF.Player) !== 0 && s.members[tc.who].equips[5] === 0x2d && enemyFlags(g, kind) & EF.Magic)
     reflected = g.random(0, 0xff) < 0x80;
   if (between(g, i, target) > g.data.bytes(0x159c, 0x30)[kind]) return false;
-  if (kind === 0x1a) s.actors[c.actor].b6 = 0x20;
+  if (kind === 0x1a) actor(g, c.actor).b6 = 0x20;
   if (between(g, i, target) !== 1) return monsterShoots(g, i, target, reflected);
-  if (kind === 0x2d) s.actors[c.actor].b6 = 0x20;
+  if (kind === 0x2d) actor(g, c.actor).b6 = 0x20;
   if (!g.soundOff) await g.sound.sweep(0x2ee, 400, 5, 0x96);
   s.d58a8[target] = i;
   if (!hitRoll(g, target, i, -s.d588f, 0)) return true;
@@ -827,7 +890,7 @@ async function monsterTurn(g: Game): Promise<void> {
     if (easedRules(g) ? g.random(0, 9) === 0 : g.random(0, 0x10) === 0x10) wake(g, s.combatTurn);
     return;
   }
-  if (c.who === 0x2d) s.actors[c.actor].b6 = 0;
+  if (c.who === 0x2d) actor(g, c.actor).b6 = 0;
   if (c.flags & CF.F2) {
     if ((c.flags & CF.Player) === 0 && g.random(0, 3) === 3) c.hp++;
     woundedState(g, s.combatTurn);
@@ -875,7 +938,9 @@ export function stat(g: Game, i: number, which: number): number {
   const c = g.combat[i];
   const s = g.s;
   if (c.flags & CF.Monster) {
-    if (which === 0) which = enemyFlags(g, c.who) & EF.Str ? Q.Str : Q.Dex;
+    // 0xff, no weapon - a creature's own blow on the party's side (attackEach), where the DOS game read no stat at all
+    // and took what was left in a register - as 0, its own: its strength or dexterity, as on a foe turn.
+    if (which === 0 || which === 0xff) which = enemyFlags(g, c.who) & EF.Str ? Q.Str : Q.Dex;
   } else if (which > 0) {
     which = which === 0xff ? Q.Dex : g.data.bytes(0x169c, 0x38)[which] === 8 ? Q.Str : Q.Dex;
   }
@@ -1013,6 +1078,8 @@ export async function damage(g: Game, i: number, amount: number): Promise<number
     s.d58a2 = 0x20;
     amount = 0;
   }
+  // Solo Mode ends at anyone's hurt (solo.ts): not a blow that does nothing, nor a body already fallen.
+  if (amount > 0 && (c.flags & CF.Dead) === 0) soloStruck(g, i, 'hit');
   // The eased rules (the port's): a sleeper hurt, and left standing, has an even chance to wake.
   if (easedRules(g) && amount > 0 && amount !== 99 && c.flags & CF.Asleep && g.random(0, 1) === 0) {
     const left = c.flags & CF.Player ? s.members[c.who].hp - amount : c.hp - amount;
@@ -1032,7 +1099,7 @@ export async function damage(g: Game, i: number, amount: number): Promise<number
       m.status = Status.Dead;
       released(g, i);
       void cue(g, deathCue(m.gender));
-      s.actors[c.actor].tile = s.actors[c.actor].anim = 0x1e;
+      actor(g, c.actor).tile = actor(g, c.actor).anim = 0x1e;
       if (c.who === s.activeMember) s.activeMember = 0xff;
     }
     drawVitals(g);
@@ -1051,7 +1118,7 @@ export async function damage(g: Game, i: number, amount: number): Promise<number
     const x = c.x;
     const y = c.y;
     const under = g.combatMap[y * 32 + x];
-    const a = s.actors[c.actor];
+    const a = actor(g, c.actor);
     if ((flags & (EF.Vanish | EF.NoCorpse)) === 0) {
       if (c.who === 0x1c) {
         a.tile = a.anim = 0x1f;
@@ -1087,8 +1154,8 @@ export async function damage(g: Game, i: number, amount: number): Promise<number
       nearSquare(g, c.x, c.y);
       const x = s.dx;
       const y = s.dy;
-      if (arenaFree(g, s.actors[c.actor].tile, x, y)) {
-        const n = placeCombatant(g, (s.actors[c.actor].tile - 0x40) >> 2, 0, x, y, s.level);
+      if (arenaFree(g, actor(g, c.actor).tile, x, y)) {
+        const n = placeCombatant(g, (actor(g, c.actor).tile - 0x40) >> 2, 0, x, y, s.level);
         if (n > -1) {
           g.combat[n].hp = c.hp;
           spawned(g, n, i);
@@ -1107,6 +1174,7 @@ export async function poison(g: Game, i: number, attacker: number): Promise<void
   const s = g.s;
   const c = g.combat[i];
   if (c.flags & CF.Player && s.members[c.who].status === Status.Good) {
+    soloStruck(g, i, 'poisoned'); // no hurt, but a blow landed (solo.ts)
     s.members[c.who].status = Status.Poisoned;
     g.print(s.members[c.who].name);
     g.say(0x6f4e); // " is poisoned!\n"
@@ -1207,7 +1275,7 @@ export async function report(g: Game, i: number, attacker: number): Promise<void
         g.say(0x9a10); // " dragged under!\n"
         await cue(g, 'DraggedUnder', () => g.sound.sweep(0x4b0, 2000, 1, 0x28));
         g.combat[i].flags |= CF.F4;
-        s.actors[g.combat[i].actor].anim = 0;
+        actor(g, g.combat[i].actor).anim = 0;
         await sleepTicks(g, 4);
       } else {
         g.say(0x9a22); // " hit!\n"
@@ -1264,7 +1332,7 @@ export function combatantAt(g: Game, x: number, y: number): number {
     const c = g.combat[i];
     if (c.x !== x || c.y !== y) continue;
     if (
-      g.s.actors[c.actor].anim !== 0xf4 &&
+      actor(g, c.actor).anim !== 0xf4 &&
       (c.flags & (CF.Player | CF.Monster)) !== 0 &&
       (c.flags & CF.Dead) === 0 &&
       (c.flags & CF.F4) === 0
@@ -1452,15 +1520,17 @@ function nearestFriend(g: Game, i: number, range: number): number {
 export async function aim(g: Game, i: number, range: number, friend = false): Promise<number> {
   const s = g.s;
   s.crosshair = 1;
-  let target = s.actors[g.combat[i].actor].b7;
+  let target = actor(g, g.combat[i].actor).b7;
+  // A foe chosen with the crosshair - by Attack, or a spell aimed at one - is where the next aim starts, in the dark too.
+  if (!friend && g.snapByHand[i] && g.snapMemory[i] >= 0) target = g.snapMemory[i];
   const tc = g.combat[target];
   if (friend) target = nearestFriend(g, i, range);
   else if (
     target > 0x1f ||
-    !standingFoe(g, target) || // the last one struck, charmed to the party's side since
+    !standingFoe(g, target, i) || // the last one struck, charmed to the party's side since
     (tc.flags & (CF.Dead | CF.Invisible)) !== 0 ||
     tc.flags === 0 ||
-    s.actors[tc.actor].tile === 0 ||
+    actor(g, tc.actor).tile === 0 ||
     between(g, i, target) > range
   )
     target = firstAim(g, i, range);
@@ -1594,18 +1664,20 @@ function missed(g: Game, i: number): void {
 export const BOLT_BEAT_MS = 350;
 
 /** COMSUBS_0a68: a ranged attack: aim, fly, hit (boomerangs come back). */
-async function rangedAttack(g: Game, i: number, weapon: number, missile: number): Promise<void> {
+async function rangedAttack(g: Game, i: number, weapon: number, missile: number, range: number): Promise<void> {
   const s = g.s;
   const needsSpace = weapon === 0x1a || weapon === 0x1c || weapon === 0x24 || weapon === 0x13 || weapon === 0x11;
   if (needsSpace && interferes(g, i, 'ranged attack')) return;
-  const d = await aim(g, i, g.data.bytes(0x1664, 0x38)[weapon]);
+  // Aimed within the reach attackWith found: the weapon's, or a creature's own - read from the weapons' table by a
+  // creature's 0xff it was none, and the crosshair stood fixed on the nearest foe, however far.
+  const d = await aim(g, i, range);
   if (d === 0) return;
   // A dagger, a spear or a throwing axe at a neighbour strikes from the hand (the port's): 1988 threw it at arm's
   // length too - kept, not spent, but flown, and a miss flew on to strike whoever stood beside the foe (missileAt).
   // The same roll to hit, the same blow. Flaming oil is thrown, to burn.
   const beside = combatantAt(g, s.crossX, s.crossY);
   if (d <= 1 && HELD.includes(weapon) && g.combat[i].flags & CF.Player && beside >= 0) {
-    s.actors[g.combat[i].actor].b7 = beside;
+    actor(g, g.combat[i].actor).b7 = beside;
     await melee(g, i, beside, weapon);
     return;
   }
@@ -1621,7 +1693,7 @@ async function rangedAttack(g: Game, i: number, weapon: number, missile: number)
     if (s.equipment[weapon] !== 0) s.equipment[weapon]--;
     else lastFlask = unequip(g, g.combat[s.combatTurn].who, weapon);
   }
-  const a = s.actors[g.combat[i].actor];
+  const a = actor(g, g.combat[i].actor);
   a.b7 = 0xff;
   const target = combatantAt(g, s.crossX, s.crossY);
   let victim: number;
@@ -1641,7 +1713,8 @@ async function rangedAttack(g: Game, i: number, weapon: number, missile: number)
     await strike(g, victim, i);
     await report(g, victim, i);
   } else if (target > -1) {
-    g.printChar('\n');
+    // On a line of its own, as a hit's is - not under an empty one, the aim having ended its line.
+    if (g.text.win.x !== 0) g.printChar('\n');
     missed(g, target);
     await missFlash(g, i);
   }
@@ -1687,7 +1760,7 @@ export async function attackWith(g: Game, i: number, weapon: number): Promise<vo
   let range: number;
   let missile: number;
   if ((c.flags & CF.Player) === 0) {
-    range = g.data.bytes(0x159c, 0x30)[c.who];
+    range = creatureReach(g, c.who);
     if (range === 1) range = 0;
     missile = g.data.bytes(0x15cc, 0x30)[c.who];
   } else {
@@ -1707,11 +1780,11 @@ export async function attackWith(g: Game, i: number, weapon: number): Promise<vo
     } else if (d === 0 || target === -1) {
       g.say(0x9a8a); // "Nothing!\n"
     } else {
-      s.actors[c.actor].b7 = target;
+      actor(g, c.actor).b7 = target;
       await melee(g, i, target, weapon);
     }
   } else {
-    await rangedAttack(g, i, weapon, missile);
+    await rangedAttack(g, i, weapon, missile, range);
   }
 }
 
@@ -1725,15 +1798,30 @@ const HELD = [0x10, 0x15, 0x16];
 /** The morning star and the halberd: a blow two squares off, flying nowhere (missileAt). */
 const REACH = [0x19, 0x22];
 
-const standingFoe = (g: Game, j: number): boolean => {
+/**
+ * Whether the field hides whoever stands at (x, y), as the view draws it (world.ts overlayActors): a room's dark (0xff),
+ * a part walled off until a trigger lays floor over it, or 0x87.
+ */
+const hiddenAt = (g: Game, x: number, y: number): boolean => {
+  const t = g.combatMap[y * 32 + x];
+  return t === 0xff || t === T.T87;
+};
+
+/**
+ * Whether combatant `j` is a foe to strike or aim at: on the field, alive, not invisible, on the foes' side, and in
+ * sight - never one the field hides, which the player cannot see (a snap target, the aim's first square, LB/RB) -
+ * unless it is the one `by` chose with the crosshair (Game.snapByHand), which stays theirs in the dark.
+ */
+const standingFoe = (g: Game, j: number, by = -1): boolean => {
   if (j < 0 || j >= 0x20) return false;
   const c = g.combat[j];
   return (
     inArena(c.x, c.y) &&
+    (!hiddenAt(g, c.x, c.y) || (by >= 0 && g.snapByHand[by] && g.snapMemory[by] === j)) &&
     combatantAt(g, c.x, c.y) === j &&
     (c.flags & (CF.Invisible | CF.Player)) === 0 &&
     onMonsterSide(g, j) &&
-    g.s.actors[c.actor].tile !== 0
+    actor(g, c.actor).tile !== 0
   );
 };
 
@@ -1752,10 +1840,10 @@ export function followUpFoe(g: Game, i: number, weapon: number, walkedInto: Bump
   const reaches = (j: number, pointed = false): boolean => reachesFoe(g, i, weapon, j, pointed);
   const risky = careful && strays(g, weapon);
   const there = walkedInto ? combatantAt(g, walkedInto.x, walkedInto.y) : -1;
-  if (walkedInto && standingFoe(g, there) && reaches(there, walkedInto.pointed === true)) return walkedInto;
+  if (walkedInto && standingFoe(g, there, i) && reaches(there, walkedInto.pointed === true)) return walkedInto;
   let best = -1;
   for (let j = 0; j < 0x20; j++) {
-    if (j === i || !standingFoe(g, j) || !reaches(j) || (risky && strayRisk(g, i, j))) continue;
+    if (j === i || !standingFoe(g, j, i) || !reaches(j) || (risky && strayRisk(g, i, j))) continue;
     if (
       best < 0 ||
       between(g, i, j) < between(g, i, best) ||
@@ -1815,10 +1903,36 @@ function reachesFoe(g: Game, i: number, weapon: number, j: number, pointed: bool
   );
 }
 
+/**
+ * The foes member combatant `i`'s `weapon` (0xff bare hands) can strike, aimed by the player: in its reach, and a shot
+ * or a throw along a clear line; the nearest first. Where auto combat aims a member's blow (autocombat.ts): the aim
+ * began on the foe last struck, or the nearest, and was loosed there though rocks stood between (issue #40).
+ */
+export function aimableFoes(g: Game, i: number, weapon: number): number[] {
+  const foes: number[] = [];
+  for (let j = 0; j < 0x20; j++) {
+    if (j === i || !standingFoe(g, j, i)) continue;
+    if (weapon === 0xff ? between(g, i, j) <= 1 : reachesFoe(g, i, weapon, j, true)) foes.push(j);
+  }
+  return nearestFirst(g, i, foes);
+}
+
 /** Whether any foe still standing is within reach of combatant `i`'s `weapon`, aimed by the player. */
 function foeInReach(g: Game, i: number, weapon: number): boolean {
-  for (let j = 0; j < 0x20; j++) if (j !== i && standingFoe(g, j) && reachesFoe(g, i, weapon, j, true)) return true;
+  for (let j = 0; j < 0x20; j++) if (j !== i && standingFoe(g, j, i) && reachesFoe(g, i, weapon, j, true)) return true;
   return false;
+}
+
+/**
+ * The helm's and the hands' places (equips 0, 2 and 3) in the order Attack takes them: the furthest reach first - a
+ * last throwing weapon kept in hand, or a weapon of no reach, as one square - and of those as far, the helm, then the
+ * hands, as 1988 took them. A spiked helm taken first, in a room cleared of foes, held its aim to the next square and
+ * ended the Attack before the crossbow beside it was raised at a trigger across the room (issue #45).
+ */
+export function strikingOrder(g: Game, member: number): number[] {
+  const e = g.s.members[member].equips;
+  const reach = (w: number): number => (w === 0xff || keepsLastThrown(g, w) ? 0 : (g.data.bytes(0x1664, 0x38)[w] ?? 0));
+  return [0, 2, 3].sort((a, b) => reach(e[b]) - reach(e[a]));
 }
 
 /**
@@ -1829,12 +1943,14 @@ function foeInReach(g: Game, i: number, weapon: number): boolean {
  */
 export function canStrike(g: Game, i: number, targets: number[]): boolean {
   const c = g.combat[i];
-  const hands = [0, 2, 3].map((h) => g.s.members[c.who].equips[h]).filter((w) => strikes(g, w));
+  const hands = strikingOrder(g, c.who)
+    .map((h) => g.s.members[c.who].equips[h])
+    .filter((w) => strikes(g, w));
   if (!hands.length) return targets.some((j) => distance(g.combat[j].x, g.combat[j].y, c.x, c.y) <= 1);
   // Attack lets a hand that reaches no foe stand aside only while another reaches one it counts (attackEach,
   // standingFoe: never one of the party). With none - the only foe a friend charmed against the party, with the
-  // Classic rules - each hand is asked in turn, and the first must reach: a spiked helm asked first, a throwing axe
-  // the hand that reached, had its aim backed out of for ever.
+  // Classic rules - each hand is asked in turn (strikingOrder), and the first must reach: one asked first that did not
+  // reach, the hand after it the one that did, had its aim backed out of for ever.
   if (!hands.some((w) => foeInReach(g, i, w))) return targets.some((j) => reachesFoe(g, i, hands[0], j, true));
   return hands.some((w) => targets.some((j) => reachesFoe(g, i, w, j, true)));
 }
@@ -1853,7 +1969,7 @@ export function foePast(g: Game, i: number, dx: number, dy: number): Bumped | nu
     const y = c.y + dy * k;
     if (!inArena(x, y)) return null;
     const j = combatantAt(g, x, y);
-    if (standingFoe(g, j)) {
+    if (standingFoe(g, j, i)) {
       const past = { x, y, pointed: true };
       return hands.some((w) => followUpFoe(g, i, w, past) === past) ? past : null;
     }
@@ -1902,20 +2018,26 @@ function nothingInReach(g: Game): void {
 async function attackEach(g: Game, i: number, weapons: number): Promise<void> {
   const s = g.s;
   if ((g.combat[i].flags & CF.Player) === 0 || weapons === 0) {
-    // X's bare hands (a member with no weapon), Snap attacks on: at the snap target beside them (snapTarget) - the
-    // weakest of those as near, as a weapon's blow goes, or the one last struck or chosen - or "Out of reach!". (A
-    // creature on the party's side aims its own, as ever.)
-    if (g.autoAim && !g.bumpFoe && g.combat[i].flags & CF.Player) {
+    // X's bare hands (a member with no weapon) or a creature's own attack, Snap attacks on: at the snap target within
+    // its reach (snapTarget) - the weakest of those as near, as a weapon's blow goes, or the one last struck or
+    // chosen - or "Out of reach!".
+    if (g.autoAim && !g.bumpFoe) {
       const best = snapTarget(g, i);
       if (best < 0) return nothingInReach(g);
       g.bumpFoe = { x: g.combat[best].x, y: g.combat[best].y };
     }
+    // Snap attacks off, a foe walked into is only where the crosshair starts, as for a member's weapons below.
+    if (!g.options.autoAim && g.bumpFoe) {
+      g.aimFrom = g.bumpFoe;
+      g.bumpFoe = null;
+    }
     const at = g.bumpFoe ? combatantAt(g, g.bumpFoe.x, g.bumpFoe.y) : -1;
     s.weapon = 0xff;
-    // Bare hands, named as a weapon is.
+    // A member's bare hands, named as a weapon is; a creature's own attack - its claws, or a daemon's fire thrown far
+    // (attackWith, by its kind) - only as an attack.
     const hands = g.t(0x6db2); // "bare hands"
     if (g.text.win.x > 1) g.printChar('\n');
-    g.print(`${hands.charAt(0).toUpperCase()}${hands.slice(1)}:`);
+    g.print(g.combat[i].flags & CF.Player ? `${hands.charAt(0).toUpperCase()}${hands.slice(1)}:` : 'Attack:');
     await attackWith(g, i, 0xff);
     if (!g.cancelled) rememberFoe(g, i, at);
     return;
@@ -1958,14 +2080,14 @@ async function attackEach(g: Game, i: number, weapons: number): Promise<void> {
   // out of the helm's reach): asked first, its aim could only be backed out of, which ended the command before the
   // bow was ever raised - and auto combat backed out of it for ever.
   const someReach = [0, 2, 3].some((h) => strikes(g, m.equips[h]) && foeInReach(g, i, m.equips[h]));
-  for (const hand of [0, 2, 3]) {
+  for (const hand of strikingOrder(g, g.combat[i].who)) {
     const weapon = m.equips[hand];
     if ((struck || someReach) && strikes(g, weapon) && !foeInReach(g, i, weapon)) continue;
     if ((walkedInto || auto) && strikes(g, weapon)) {
       const foe = followUpFoe(g, i, weapon, walkedInto ?? snap, true);
       if (!foe) continue;
       g.bumpFoe = foe;
-    } else if (on && aimedAt >= 0 && strikes(g, weapon) && standingFoe(g, aimedAt) && reachesFoe(g, i, weapon, aimedAt, true)) {
+    } else if (on && aimedAt >= 0 && strikes(g, weapon) && standingFoe(g, aimedAt, i) && reachesFoe(g, i, weapon, aimedAt, true)) {
       g.bumpFoe = { x: g.combat[aimedAt].x, y: g.combat[aimedAt].y, pointed: true };
     }
     const byHand = g.bumpFoe === null;
@@ -1973,7 +2095,7 @@ async function attackEach(g: Game, i: number, weapons: number): Promise<void> {
     const at = g.bumpFoe ? combatantAt(g, g.bumpFoe.x, g.bumpFoe.y) : -1;
     const attacked = await attackHand(g, weapon, weapons);
     // The first blow's foe is the member's to strike again (snapTarget) - walked into, snapped at or aimed at by hand.
-    if (attacked && !struck && !g.cancelled) rememberFoe(g, i, at);
+    if (attacked && !struck && !g.cancelled) rememberFoe(g, i, at, byHand);
     if (g.cancelled) {
       if (struck) g.cancelled = false;
       return;
@@ -1992,16 +2114,29 @@ function nearestFirst(g: Game, i: number, js: number[]): number[] {
 }
 
 /**
- * The foes member combatant `i`'s snap attack (X, Snap attacks on) could open on, as attackEach would: those the first
- * hand to reach one reaches - a shot only along a clear line - or with no weapon, those beside them; the nearest
- * first. None, for a creature, or a member whose bow has nothing to shoot (unloaded).
+ * The foes combatant `i`'s snap attack (X, Snap attacks on) could open on, as attackEach would: a member's, those the
+ * first hand to reach one reaches - a shot only along a clear line - or with no weapon, those beside them; a creature
+ * on the party's side's, those within its own reach (creatureReach); the nearest first. None for one on the foes'
+ * side, or a member whose bow has nothing to shoot (unloaded).
  */
 export function snapTargets(g: Game, i: number): number[] {
   const c = g.combat[i];
-  if (!c || (c.flags & CF.Player) === 0 || onMonsterSide(g, i) || unloaded(g, c.who)) return [];
+  if (!c || c.flags === 0 || c.flags & CF.Dead || onMonsterSide(g, i)) return [];
   const foes: number[] = [];
-  for (let j = 0; j < 0x20; j++) if (j !== i && standingFoe(g, j)) foes.push(j);
-  const hands = [0, 2, 3].map((h) => g.s.members[c.who].equips[h]).filter((w) => strikes(g, w));
+  for (let j = 0; j < 0x20; j++) if (j !== i && standingFoe(g, j, i)) foes.push(j);
+  if (!(c.flags & CF.Player)) {
+    // A creature on the party's side: a neighbour for its blow; for what it throws, spits or breathes, within its
+    // reach along a clear line (attackWith, rangedAttack).
+    const reach = creatureReach(g, c.who);
+    const missile = g.data.bytes(0x15cc, 0x30)[c.who];
+    const reaches = (j: number): boolean =>
+      reach <= 1 ? between(g, i, j) <= 1 : between(g, i, j) <= reach && clearShot(g, c.x, c.y, g.combat[j].x, g.combat[j].y, missile);
+    return nearestFirst(g, i, foes.filter(reaches));
+  }
+  if (unloaded(g, c.who)) return [];
+  const hands = strikingOrder(g, c.who)
+    .map((h) => g.s.members[c.who].equips[h])
+    .filter((w) => strikes(g, w));
   if (!hands.length)
     return nearestFirst(
       g,
@@ -2016,17 +2151,19 @@ export function snapTargets(g: Game, i: number): number[] {
 }
 
 /**
- * Those of the party's side a stray from member combatant `i`'s snap attack at foe `j` might strike: about the foe,
+ * Those of the party's side a stray from combatant `i`'s snap attack at foe `j` might strike: about the foe,
  * where a hand's shot or throw that reaches it would land if it missed (strays, atStrayRisk).
  */
 function snapRisks(g: Game, i: number, j: number): number[] {
   const c = g.combat[i];
+  // A creature's shot flies on when it misses, as an arrow does; its blow goes nowhere.
+  if (!(c.flags & CF.Player)) return creatureReach(g, c.who) > 1 ? atStrayRisk(g, i, j) : [];
   const hands = [0, 2, 3].map((h) => g.s.members[c.who].equips[h]).filter((w) => strikes(g, w));
   return hands.some((w) => strays(g, w) && reachesFoe(g, i, w, j, false)) ? atStrayRisk(g, i, j) : [];
 }
 
 /**
- * The foe member combatant `i`'s snap attack opens on: the one they last struck or chose (Game.snapMemory) while it
+ * The foe combatant `i`'s snap attack opens on: the one they last struck or chose (Game.snapMemory) while it
  * is still one to open on, else the nearest a stray could not carry into a friend, else the nearest (snapTargets);
  * -1 where there is none.
  */
@@ -2037,15 +2174,21 @@ export function snapTarget(g: Game, i: number): number {
   return list.find((j) => !snapRisks(g, i, j).length) ?? list[0];
 }
 
-/** The foe member combatant `i` has struck - `at`, or where the crosshair was - theirs to open on again (snapTarget). */
-function rememberFoe(g: Game, i: number, at = -1): void {
-  if ((g.combat[i].flags & CF.Player) === 0) return;
+/**
+ * The foe combatant `i` (a member, or a creature on the party's side) has struck - `at`, or where the crosshair was - theirs
+ * to open on again (snapTarget); `byHand`, chosen with the crosshair, it stays theirs in the dark (standingFoe).
+ */
+export function rememberFoe(g: Game, i: number, at = -1, byHand = false): void {
   const j = at >= 0 ? at : combatantAt(g, g.s.crossX, g.s.crossY);
-  if (j >= 0 && j !== i && onMonsterSide(g, j)) g.snapMemory[i] = j;
+  if (j >= 0 && j !== i && onMonsterSide(g, j)) {
+    // Struck again by a snap attack, a foe chosen by hand stays so.
+    g.snapByHand[i] = byHand || (g.snapByHand[i] && g.snapMemory[i] === j);
+    g.snapMemory[i] = j;
+  }
 }
 
 /**
- * LB or RB at a fight's prompt (input.ts getCommandKey): the member's snap target one on (`step` 1) or back (-1),
+ * LB or RB at a fight's prompt (input.ts getCommandKey): the snap target of whoever's turn it is one on (`step` 1) or back (-1),
  * round from the last to the first; theirs from then on (snapMemory). No turn is spent.
  */
 export function cycleSnap(g: Game, step: number): void {
@@ -2053,7 +2196,10 @@ export function cycleSnap(g: Game, step: number): void {
   const list = snapTargets(g, i);
   if (!list.length) return;
   const at = list.indexOf(snapTarget(g, i));
-  g.snapMemory[i] = list[(at + step + list.length) % list.length];
+  const next = list[(at + step + list.length) % list.length];
+  // Stepped off, a foe chosen by hand in the dark is let go (the shoulders step only between foes in sight).
+  g.snapByHand[i] &&= g.snapMemory[i] === next;
+  g.snapMemory[i] = next;
   updateFrame(g);
 }
 
@@ -2091,7 +2237,7 @@ function stepAim(g: Game, i: number, range: number, friend: boolean, step: numbe
     const c = g.combat[j];
     if (friend) {
       if (c.flags && !(c.flags & (CF.Dead | CF.Invisible)) && !onMonsterSide(g, j) && combatantAt(g, c.x, c.y) === j) list.push(j);
-    } else if (standingFoe(g, j)) list.push(j);
+    } else if (standingFoe(g, j, i)) list.push(j);
   }
   if (!list.length) return;
   nearestFirst(g, i, list);
@@ -2331,17 +2477,17 @@ export function trigger(g: Game, x: number, y: number): boolean {
 
 /** COMBAT_1236: remove a combatant (negative: -index - 1) or an actor (positive: index + 1). */
 export function removeCombatant(g: Game, n: number): void {
-  let actor: number;
+  let slot: number;
   if (n < 0) {
     const c = g.combat[-n - 1];
-    actor = c.actor;
+    slot = c.actor;
     if (!(c.flags & CF.Player)) g.gone.set(-n - 1, c.who);
     c.clear();
     g.charmedBy.delete(-n - 1); // one charmed who leaves the field - escapes, or is taken off it - is charmed no more
   } else {
-    actor = n - 1;
+    slot = n - 1;
   }
-  const a = g.s.actors[actor];
+  const a = actor(g, slot);
   a.y = a.z = a.b5 = a.tile = a.anim = a.x = 0;
 }
 
@@ -2384,7 +2530,7 @@ export function passOut(g: Game): number {
 }
 
 /** SJOG_1bb2: a member leaves the arena (all by the same side, where it matters). */
-async function leaveArena(g: Game, i: number, dir: number): Promise<boolean> {
+export async function leaveArena(g: Game, i: number, dir: number): Promise<boolean> {
   const s = g.s;
   if ((s.partyTile & 0xf8) === 0x20) {
     g.say(0x8e76); // "\nStay with ship!\n"
@@ -2402,8 +2548,19 @@ async function leaveArena(g: Game, i: number, dir: number): Promise<boolean> {
   countSides(g);
   g.say(s.dx === 0 ? 0x8ea6 : 0x8eae); // "Leave!\n" : "Escape!\n"
   await cue(g, 'Withdraw', () => g.sound.sweep(0x4b0, 2000, 1, 0x28));
+  // Solo Mode's member walking off a won field (solo.ts): the whole party leaves with them, by the same way - asleep
+  // or not - as each walking off it would (the port's). Where foes stand, they go alone, as in 1988.
+  const solo = soloOn(g) && (g.combat[i].flags & CF.Player) !== 0 && g.combat[i].who === s.activeMember;
+  const party = solo && fieldWon(g);
+  if (solo && !party) endSolo(g);
   s.activeMember = 0xff;
   removeCombatant(g, -i - 1);
+  if (party) {
+    for (let j = 0; j < 0x20; j++) {
+      const c = g.combat[j];
+      if (c.flags !== 0 && (c.flags & CF.Dead) === 0 && !onMonsterSide(g, j)) removeCombatant(g, -j - 1);
+    }
+  }
   drawVitals(g);
   updateFrame(g);
   return true;
@@ -2432,9 +2589,9 @@ async function movePlayer(g: Game, i: number, key: number): Promise<boolean> {
   const lying = pad && combatantAt(g, x, y) < 0 ? thingAt(g, x, y) : 0;
   const stopsAt = corpseBlocks(lying) || (isLoot(lying) && eased(g.options));
   // While foes stand, such a thing is stepped over, not stopped at (bumpAct.ts foesAbout).
-  if (arenaFree(g, s.actors[c.actor].tile, x, y) && !(stopsAt && !foesAbout(g, 'combat'))) {
-    s.actors[c.actor].x = c.x = x;
-    s.actors[c.actor].y = c.y = y;
+  if (arenaFree(g, actor(g, c.actor).tile, x, y) && !(stopsAt && !foesAbout(g, 'combat'))) {
+    actor(g, c.actor).x = c.x = x;
+    actor(g, c.actor).y = c.y = y;
     if (!g.soundOff) void g.sound.noise(1, 0x19, 1000);
     if (s.combatFlags & 0x82) trigger(g, x, y);
     return true;
@@ -2490,11 +2647,11 @@ async function movePlayer(g: Game, i: number, key: number): Promise<boolean> {
 export function thingAt(g: Game, x: number, y: number): number {
   let corpse = 0;
   for (let a = 1; a < 0x20; a++) {
-    const actor = g.s.actors[a];
-    if (actor.tile === 0 || actor.x !== x || actor.y !== y) continue;
+    const rec = actor(g, a);
+    if (rec.tile === 0 || rec.x !== x || rec.y !== y) continue;
     if (g.combat.some((c) => c.flags !== 0 && !(c.flags & CF.Dead) && c.actor === a)) continue;
-    if (actor.tile === 0x1f) corpse = actor.tile;
-    else return actor.tile;
+    if (rec.tile === 0x1f) corpse = rec.tile;
+    else return rec.tile;
   }
   return corpse;
 }
@@ -2539,8 +2696,8 @@ export async function klimbInCombat(g: Game): Promise<boolean> {
     const { actorTileAtRev } = await import('./actors.ts');
     if (tileAt(g, x, y) === T.T4C && actorTileAtRev(g, x, y, 0) === 0) {
       const c = g.combat[s.combatTurn];
-      s.actors[c.actor].x = c.x = x;
-      s.actors[c.actor].y = c.y = y;
+      actor(g, c.actor).x = c.x = x;
+      actor(g, c.actor).y = c.y = y;
       trigger(g, x, y);
     } else {
       g.say(0x8efa); // "What?\n"
@@ -2629,13 +2786,14 @@ async function escape(g: Game): Promise<number> {
       break;
     }
   }
-  const leave = anyone && !(s.combatFlags & 0x80) && s.battleWon !== 0;
+  const won = fieldWon(g); // no foe standing again since the victory (turn.ts)
+  const leave = anyone && !(s.combatFlags & 0x80) && won;
   if (!leave) g.say(0x4574); // "Escape"
   if (anyone) {
     if (s.combatFlags & 0x80) {
       g.say(0x457b); // "-Not here!\n"
       stay = true;
-    } else if (s.battleWon === 0) {
+    } else if (!won) {
       g.say(0x4587); // "-Not yet!\n"
       stay = true;
     }
@@ -2644,14 +2802,18 @@ async function escape(g: Game): Promise<number> {
     if (leave)
       g.say(0x8ea6); // "Leave!\n"
     else g.printChar('!');
+    // A creature on the party's side escaping once every member has left the field, the foes still standing: it goes,
+    // and the fight ends as the members' flight - not with the foes swept off the field too, a victory (the port's;
+    // the DOS game's took everyone, and a dungeon's room was cleared by it).
+    const flight = !anyone && s.battleWon === 0;
     for (let i = 0; i < 0x20; i++) {
-      if (g.combat[i].flags !== 0) {
+      if (g.combat[i].flags !== 0 && !(flight && onMonsterSide(g, i))) {
         removeCombatant(g, -i - 1);
         updateFrame(g);
       }
     }
     for (let i = 0; i < 0x20; i++) {
-      if (s.actors[i].tile !== 0) {
+      if (actor(g, i).tile !== 0) {
         removeCombatant(g, i + 1);
         updateFrame(g);
       }
@@ -2667,7 +2829,6 @@ async function escape(g: Game): Promise<number> {
 
 /** COMBAT_1b1e: what the square does at the end of a turn: fire and lava burn, swamp poisons, fields act. */
 async function squareEffect(g: Game, i: number): Promise<void> {
-  const s = g.s;
   const c = g.combat[i];
   const t = g.combatMap[c.y * 32 + c.x];
   let kind = 0;
@@ -2675,8 +2836,8 @@ async function squareEffect(g: Game, i: number): Promise<void> {
   if (t === 4) kind = 50;
   if (kind === 0) {
     for (let a = 0; a < 0x20; a++) {
-      if (a === c.actor || c.x !== s.actors[a].x || c.y !== s.actors[a].y) continue;
-      const at = s.actors[a].tile;
+      if (a === c.actor || c.x !== actor(g, a).x || c.y !== actor(g, a).y) continue;
+      const at = actor(g, a).tile;
       if (at === 0xea) kind = 100;
       if (at === 0xe8) kind = 50;
       if (at === 0xe9) kind = 150;
@@ -2695,7 +2856,7 @@ async function squareEffect(g: Game, i: number): Promise<void> {
       g.vitalsDirty = 1;
       break;
     case 50:
-      if (s.actors[c.actor].tile < 0x80) {
+      if (actor(g, c.actor).tile < 0x80) {
         await poison(g, i, -1);
         await hitFlash(g, i, true); // a poison field
       }
@@ -2712,7 +2873,7 @@ async function regurgitate(g: Game, i: number): Promise<void> {
   g.say(0x6f5e); // " regurgitated!\n"
   if (!g.soundOff) await g.sound.noise(1, 7000, 600);
   c.flags &= ~CF.F4;
-  s.actors[c.actor].anim = s.actors[c.actor].tile;
+  actor(g, c.actor).anim = actor(g, c.actor).tile;
 }
 
 // --- The player's turn -------------------------------------------------------------------------
@@ -2973,6 +3134,13 @@ async function playerTurn(g: Game): Promise<void> {
             case 0x58:
               await misc(0x6ee0, 1);
               break;
+            case SOLO:
+            case SOLO_OFF:
+              // Solo Mode and Cancel Solo (solo.ts), from a controller's menu: no turn spent.
+              if (key === SOLO) startSolo(g);
+              else endSolo(g);
+              again = true;
+              break;
             default:
               g.say(0x6ee6); // "What?\n"
               done = false;
@@ -3013,6 +3181,7 @@ export async function combatLoop(g: Game): Promise<boolean> {
   g.fightOdds = { foes: s.dx, party: s.dy }; // the sides as it begins (modernKarma.ts battleOutcome)
   // A fight's own: no snap target yet, and a tip to come (combatTip).
   g.snapMemory.fill(-1);
+  g.snapByHand.fill(false);
   g.fightTipped = false;
   musicForMap(g);
   for (;;) {
@@ -3038,6 +3207,7 @@ export async function combatLoop(g: Game): Promise<boolean> {
       s.blink = 1;
       if (onMonsterSide(g, s.combatTurn)) await monsterTurn(g);
       else await playerTurn(g);
+      await heedAutoKeys(g);
       s.d58a8[s.combatTurn] = 0xff;
       if (easedRules(g)) await shakeCharm(g, s.combatTurn);
       await castOut(g);
@@ -3128,12 +3298,13 @@ export const avatarAt = (g: Game): number => g.combat.findIndex((c) => (c.flags 
 
 /**
  * Whether auto combat (autocombat.ts) plays the turn the fight is on: any of the party's side with All; with Allies,
- * any but the Avatar's, until it is handed back for the fight (Game.autoHeld).
+ * any but the Avatar's; either until it is handed back for the fight (Game.autoHeld).
  */
 export function autoPlaysTurn(g: Game): boolean {
   const mode = g.options.autoCombat;
+  if (g.autoHeld) return false;
   if (mode === 'all') return true;
-  return mode === 'allies' && !g.autoHeld && g.s.combatTurn !== avatarAt(g);
+  return mode === 'allies' && g.s.combatTurn !== avatarAt(g);
 }
 
 /** ULTIMA_5f86: to the arena and back: actors put aside, combat or camping, then everything restored. */
@@ -3152,10 +3323,10 @@ export async function specialMap(g: Game, flags: number, a: number, b: number): 
   g.autoIdle = 0;
   g.autoHeld = false;
   g.autoSwitchedAt = '';
-  g.savedActorBytes.set(s.b.subarray(0x5c5a - 0x55a6, 0x5c5a - 0x55a6 + 0x100));
+  g.combatTable = copyActorTable(g);
   let fight = true;
   if (flags === 0) {
-    const a0 = s.actors[a];
+    const a0 = actor(g, a);
     let kind = (a0.tile & 0xfc) === 0x2c ? 1 : (a0.tile - 0x40) >> 2;
     if (a0.b5 > 0x7f) kind += 0x100;
     await prepareCombat(g, 1, kind);
@@ -3186,7 +3357,7 @@ export async function specialMap(g: Game, flags: number, a: number, b: number): 
   musicForMap(g);
   drawVitals(g);
   s.activeMember = s.members[active]?.status !== Status.Dead && s.members[active]?.status !== Status.Sleeping ? active : 0xff;
-  s.b.set(g.savedActorBytes, 0x5c5a - 0x55a6);
+  restoreActorTable(g, g.combatTable);
 }
 
 /** SJOG_203e: after the fight: the Mirror's end, the actors back, the foe gone (pirate ships left to board). */
@@ -3196,28 +3367,29 @@ async function afterCombat(g: Game, foe: number): Promise<void> {
     const { endgame } = await import('./story.ts');
     await endgame(g);
   }
-  s.b.set(g.savedActorBytes, 0x5c5a - 0x55a6);
+  restoreActorTable(g, g.combatTable);
   if ((s.combatFlags & 0x82) === 0) {
-    if (foe < 0x20) {
-      const a = s.actors[foe];
-      if (s.battleWon !== 0 && (a.tile & 0xfc) === 0x2c) {
-        a.tile -= 8;
-        a.anim -= 8;
-        a.b5 = 99;
-        a.b7 = 2;
-      } else {
-        a.tile = a.anim = a.x = a.y = a.z = 0;
-      }
-    }
     g.printChar('\n');
     s.mapId = s.savedMapId;
+    if (foe < 0x20) takePrize(g, foe);
   }
+}
+
+/**
+ * The foe gone from the world after the fight - a pirate ship beaten, a frigate to board: it leaves the creatures'
+ * table for the vehicles' store (hull whole, two skiffs aboard), as 1988 turned the actor into one.
+ */
+export function takePrize(g: Game, foe: number): void {
+  const a = actor(g, foe);
+  if (g.s.battleWon !== 0 && (a.tile & 0xfc) === 0x2c)
+    leaveVehicle(g, { kind: 'frigate', tile: a.tile - 8, x: a.x, y: a.y, z: a.z, hull: 99, skiffs: 2 });
+  setActor(g, foe, 0, 0, 0, 0, 0, 0);
 }
 
 /** ULTIMA_6150_Combat: a fight with actor `foe` on an arena chosen by the ground and the foe. */
 export async function attackCombat(g: Game, foe: number): Promise<void> {
   const s = g.s;
-  const a = s.actors[foe];
+  const a = actor(g, foe);
   const kind = a.tile & 0xfc;
   g.printChar('\n');
   g.printChar(0xfc);
@@ -3312,7 +3484,7 @@ async function camp(g: Game, flags: number, guard: number, hours: number): Promi
   }
   updateFrame(g);
   if (bard !== -1) {
-    const a = s.actors[g.combat[bard].actor];
+    const a = actor(g, g.combat[bard].actor);
     const [t, an] = [a.tile, a.anim];
     a.tile = a.anim = 0x5f;
     g.banjoNote = 1;
@@ -3323,7 +3495,7 @@ async function camp(g: Game, flags: number, guard: number, hours: number): Promi
     updateFrame(g);
   }
   g.say(0x41d4); // "Zzzzzz...\n\n"
-  const guardTile = guard !== -1 ? s.actors[g.combat[guardC].actor].tile : 0;
+  const guardTile = guard !== -1 ? actor(g, g.combat[guardC].actor).tile : 0;
   // A rest as soon as it is earned, the poisoned and the watch not healed (rest.ts restTimer).
   const timer = restTimer(g, (m) => poisoned[m] !== 0 || m === guard);
   while (until !== s.hour) {
@@ -3381,8 +3553,8 @@ async function camp(g: Game, flags: number, guard: number, hours: number): Promi
           break;
       }
       if (inArena(s.dx, s.dy) && arenaFree(g, guardTile, s.dx, s.dy)) {
-        c.x = s.actors[c.actor].x = s.dx;
-        c.y = s.actors[c.actor].y = s.dy;
+        c.x = actor(g, c.actor).x = s.dx;
+        c.y = actor(g, c.actor).y = s.dy;
         updateFrame(g);
       }
     }
@@ -3433,12 +3605,11 @@ export function apparitionComes(g: Game): boolean {
 
 /** OUTSUBS_0658: the old man appears at the camp: healing, levels by experience, and a word on karma. */
 async function apparition(g: Game): Promise<void> {
-  const s = g.s;
   g.say(0x7750); // "An apparition!\n"
   const snd = g.soundOff ? null : g.sound;
   await snd?.pulse(0x0a3c, 1, 10000, 0x9c4, 6);
   for (const f of g.data.words(0x3a26, 6)) await snd?.pulse(f, 1, 5000, 200, 0xd);
-  const man = s.actors[10];
+  const man = actor(g, 10);
   man.x = man.y = 5;
   man.tile = man.anim = 0x16;
   await reveal(g, 0x174, 5, 5);
@@ -3458,7 +3629,7 @@ async function apparition(g: Game): Promise<void> {
 /** The old man's gifts to each of the party - healed, raised a level where earned - and his word on their karma. */
 async function blessings(
   g: Game,
-  man: Game['s']['actors'][number],
+  man: ReturnType<typeof actor>,
   snd: Game['sound'] | null,
   pause: (g: Game) => Promise<boolean>,
 ): Promise<void> {
@@ -3469,10 +3640,10 @@ async function blessings(
     if (p.status === Status.Dead) continue;
     p.hp = p.maxHp;
     p.status = Status.Good;
-    let figure = s.actors[0];
+    let figure = party(g);
     for (const c of g.combat) {
       if (c.who === m) {
-        figure = s.actors[c.actor];
+        figure = actor(g, c.actor);
         break;
       }
     }
@@ -3542,6 +3713,18 @@ export async function campOutdoors(g: Game, guard: number, hours: number): Promi
  * Standard look marks the turn's square with the ultima3 Standard outline, which stays (nothing blinks).
  */
 export function drawCombatMarks(g: Game): void {
+  // A box over the view (a menu, the townsman's words): the marks keep out of it, as the squares it covers are left
+  // undrawn (world.ts covered) - the snap target's arrows and a friend's warning showed through the command menu.
+  const d = g.draw;
+  d.mask?.(g.covers.size > 0 ? [...g.covers.values()] : null);
+  try {
+    combatMarks(g);
+  } finally {
+    d.mask?.(null);
+  }
+}
+
+function combatMarks(g: Game): void {
   const s = g.s;
   const d = g.draw;
   const marks = g.options.tileSet === 'standard' && d.aim !== undefined;
@@ -3665,12 +3848,12 @@ export { freeActor, setActor };
 /** ULTIMA_3c9a_HoleUpCmd (outdoors and in dungeons): a ship's crew repairs the hull; otherwise the party camps. */
 export async function holeUpCommand(g: Game): Promise<number> {
   const s = g.s;
-  const party = s.actors[0];
-  let tile = party.anim;
+  const pa = party(g);
+  let tile = pa.anim;
   g.say(0xa2c2); // "Hole up & "
   if ((tile & 0xf8) === 0x20) {
     g.say(0xa2ce); // "\nrepair...\n\n"
-    if (party.anim < 0x24) {
+    if (pa.anim < 0x24) {
       g.say(0xa2dc); // "Sails must be\n"
       g.say(0xa2ec); // "lowered!\n\n"
     } else {
@@ -3681,10 +3864,10 @@ export async function holeUpCommand(g: Game): Promise<number> {
         if ((s.partyTile & 0xfc) !== 0x24) return 1;
         passTime(g, 5);
       }
-      do party.b5 = Math.min(party.b5 + g.random(1, 3), 99);
-      while (party.b5 < 10);
+      do pa.b5 = Math.min(pa.b5 + g.random(1, 3), 99);
+      while (pa.b5 < 10);
       g.say(0xa2f8); // "Hull now "
-      g.printNumber(party.b5, 2);
+      g.printNumber(pa.b5, 2);
       g.say(0xa302); // "!\n\n"
       g.vitalsDirty = 1;
     }
@@ -3696,7 +3879,7 @@ export async function holeUpCommand(g: Game): Promise<number> {
     g.say(0xa30e); // "On land or ship!\n\n"
     return 1;
   }
-  if (s.mapId < 0x21 && party.anim !== A.Avatar) {
+  if (s.mapId < 0x21 && pa.anim !== A.Avatar) {
     g.say(0xa322); // "On foot!\n"
     return 1;
   }

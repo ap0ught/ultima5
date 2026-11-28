@@ -6,6 +6,7 @@
  * each play as they like; with no character, the machine's.
  */
 
+import { storageKey } from '../brand.ts';
 import { INPUT_PACE_NAMES, type InputPace } from '../ui/holds.ts';
 import type { Suite } from '../audio/sfxKeys.ts';
 import type { Soundtrack } from '../audio/soundtracks.ts';
@@ -23,18 +24,21 @@ export interface Options {
    */
   autoCombat: AutoCombat;
   /** Dark bands over the picture, as a CRT showed it. */
-  /** Scanlines in the Modern look; the PC (1988) look keeps its own (pcScanlines). */
+  /** Scanlines in the Enhanced interface; Retro keeps its own (pcScanlines). */
   scanlines: boolean;
-  /** Scanlines in the PC (1988) look: on until turned off, as an old monitor showed it. */
+  /** Scanlines in the Retro interface: on until turned off, as an old monitor showed it. */
   pcScanlines: boolean;
-  /** The look: Modern ('standard', the port's screen) or PC (1988) ('original', the EGA game's screen and tiles). */
+  /**
+   * The interface (Gameplay's Interface): Enhanced ('standard', the port's screen and conveniences) or Retro
+   * ('original', the 1988 game's screen and its square-by-square play). The values are the looks' old names, kept so
+   * saved settings carry over.
+   */
   tileSet: TileSet;
-  /** The Modern look's tiles (Tiles): Modern PC, Apple ][ or PC EGA. */
+  /**
+   * The tiles (Appearance's Tiles), one choice for either interface, its frame and dungeon with them: Remastered (Enhanced
+   * alone), PC EGA, PC CGA, or another computer's (Apple Color, //e, //c, Sharp X68k, C64).
+   */
   tiles: Tiles;
-  /** The PC (1988) look's tiles (Tiles, under that look): PC EGA or Apple ][. */
-  pcTiles: PcTiles;
-  /** Modern PC's people and creatures drawn with a fine black line round them, to be seen on busy ground. */
-  outlines: boolean;
   /**
    * The Sound setting: the music and its effects together - Classical (the default), Electronic or Ambient, each its
    * soundtrack and the suite of effects in its sound, or Upgrade (2001), the Upgrade's MIDI and the PC speaker's effects.
@@ -71,6 +75,12 @@ export interface Options {
    * in their name's colour. Off, the colour alone. The EGA look shows the letter in the line, as 1988 did, either way.
    */
   statusLetters: boolean;
+  /**
+   * The lettering of menus, the log, talk and the party panel, whatever the look (Appearance > Font): SixtyFour, the
+   * Modern look's; Legible (Atkinson Hyperlegible Mono) and Dyslexic (OpenDyslexic Mono), set for reading, which the
+   * story pages take too; or DOS, the game's own 8-by-8 letters.
+   */
+  font: FontChoice;
   /**
    * Where a townsman's words are shown (speech.ts, the port's): Play, a panel in the play area, the party and they in
    * sight between it and the menu; Log, the message log, as 1988 had it.
@@ -199,6 +209,25 @@ export function soundtrackOf(c: SoundChoice): Soundtrack {
 export function effectsOf(c: SoundChoice): Suite | 'original' {
   return c === 'upgrade' ? 'original' : c;
 }
+/** What the Audio lines say, in a game's own words where they differ from Ultima V's: a Sound choice's note, the Music level's. */
+export interface AudioWords {
+  sound?: Partial<Record<SoundChoice, string>>;
+  music?: string;
+}
+/** The game's own words for the Audio lines (useAudioWords); none, Ultima V's. */
+let audioWords: AudioWords = {};
+/** The Audio lines' words this game says otherwise than Ultima V (its entry's, as useLooks); null, Ultima V's. */
+export function useAudioWords(words: AudioWords | null): void {
+  audioWords = words ?? {};
+}
+/** What the game's Sound line says of choice `c` in its own words; undefined for Ultima V's (menu.ts). */
+export function soundNote(c: SoundChoice): string | undefined {
+  return audioWords.sound?.[c];
+}
+/** What the game's Music level line says in its own words; undefined for Ultima V's (menu.ts). */
+export function musicNote(): string | undefined {
+  return audioWords.music;
+}
 /** The Sound choice a soundtrack of an earlier build's Music setting becomes. */
 const CHOICE_OF: Record<string, SoundChoice> = {
   classical: 'classical',
@@ -218,30 +247,95 @@ export type TileSet = 'standard' | 'original';
 /**
  * The Standard look's tiles, as the ultima3 port offers its sets. Modern PC: the original land out in the world, its
  * shores and edges still drawn from the map, and the original actors and furniture lifted onto it (originals.ts); the
- * towns' floors and walls and the buildings the Standard look's. Apple ][: Ultima V's own Apple II tiles, in the Apple
- * II's six colours, tile by tile on black (appleArt.ts). PC EGA: the player's own tiles as the
- * 1988 PC game drew them, each whole on black, in the Modern look's screen (egaTiles.ts). The PC (1988) look (tileSet
- * 'original') has a choice of its own (PcTiles).
+ * towns' floors and walls and the buildings the Standard look's. PC EGA: the player's own tiles as the 1988 PC game
+ * drew them, each whole on black, in the Modern look's screen (egaTiles.ts). PC CGA: the 1988 PC game's tiles for a
+ * CGA card, from its TILES.4, shipped as a sheet (sheetArt.ts CGA_SHEET). And Ultima V's own tiles from the other
+ * computers it was made for, tile by tile on black: Apple Color, the Apple II's in its six colours (appleArt.ts);
+ * Apple //e and Apple //c, the same on a green and a white monitor; Sharp X68k, the Japanese X68000 release's; C64,
+ * the Commodore 64's (sheetArt.ts). Remastered (once Modern PC; 'modern-pc') is the Enhanced interface's alone: Retro
+ * (tileSet 'original') offers the rest (PcTiles). Upgrade VGA ('pc-vga'): a fan-made VGA upgrade's tiles, for a game
+ * that has one and offers it (useLooks) - not one of Ultima V's eight (TILES), which never offers it.
  */
-export type Tiles = 'modern-pc' | 'apple2' | 'pc-ega';
-export const TILES: readonly Tiles[] = ['modern-pc', 'apple2', 'pc-ega'];
-/** The PC (1988) look's tiles: the EGA tiles as the game drew them, or the Apple ][ set's in their place. */
-export type PcTiles = Extract<Tiles, 'pc-ega' | 'apple2'>;
-export const PC_TILES: readonly PcTiles[] = ['pc-ega', 'apple2'];
+export type Tiles = 'modern-pc' | 'pc-ega' | 'pc-cga' | 'pc-vga' | 'apple2' | 'apple2e' | 'apple2c' | 'x68k' | 'c64';
+/** Ultima V's eight looks, the ones it offers. */
+export const TILES: readonly Tiles[] = ['modern-pc', 'pc-ega', 'pc-cga', 'apple2', 'apple2e', 'apple2c', 'x68k', 'c64'];
+/** Every look a game may offer (useLooks): Ultima V's eight and Upgrade VGA. A saved look is kept if it is one of these. */
+export const ALL_TILES: readonly Tiles[] = [...TILES, 'pc-vga'];
+/** The Retro interface's tiles: every set but Remastered, which is drawn for the Enhanced screen alone. */
+export type PcTiles = Exclude<Tiles, 'modern-pc'>;
+/** Ultima V's Retro tiles: its eight but Remastered. */
+export const PC_TILES: readonly PcTiles[] = ['pc-ega', 'pc-cga', 'apple2', 'apple2e', 'apple2c', 'x68k', 'c64'];
+
+/** The looks the game offers, as its entry sets them (useLooks): Ultima V's eight unless it says otherwise. */
+let offered: readonly Tiles[] = TILES;
+/** What the game says of its looks on Appearance's Look line, where it says other than Ultima V (useLooks). */
+let notes: Partial<Record<Tiles, string>> = {};
+
+/**
+ * The Looks this game offers in Appearance (its entry's, as useSaves and useGameSpec are): a port whose art is not
+ * yet made offers fewer - the Ultima IV port PC EGA alone until its Remastered is baked; and what its Look line says
+ * of each, where the game's own words differ from Ultima V's (`ownNotes`, lookNote). Null, Ultima V's eight and words.
+ */
+export function useLooks(looks: readonly Tiles[] | null, ownNotes: Partial<Record<Tiles, string>> = {}): void {
+  offered = looks ?? TILES;
+  notes = looks ? ownNotes : {};
+}
+
+/** What the game's Look line says of look `t` in its own words (useLooks); undefined for Ultima V's (menu.ts). */
+export function lookNote(t: Tiles): string | undefined {
+  return notes[t];
+}
+
+/** The looks offered under the interface `tileSet`: Retro never Remastered, which is drawn for the Enhanced screen. */
+export function looksOffered(tileSet: TileSet): readonly Tiles[] {
+  return tileSet === 'standard' ? offered : offered.filter((t) => t !== 'modern-pc');
+}
 
 export const TILES_NAMES: Record<Tiles, string> = {
-  'modern-pc': 'Modern PC',
-  apple2: 'Apple ][',
+  'modern-pc': 'Remastered',
   'pc-ega': 'PC EGA',
+  'pc-cga': 'PC CGA',
+  'pc-vga': 'Upgrade VGA',
+  apple2: 'Apple Color',
+  apple2e: 'Apple //e',
+  apple2c: 'Apple //c',
+  x68k: 'Sharp X68k',
+  c64: 'C64',
 };
 
 /** The settings in use with no character: a fresh machine's, or the last character's once they are deleted. */
-export const SETTINGS_KEY = 'ultima5.settings';
+export const SETTINGS_KEY = storageKey('settings');
 
 /** Where the settings in use are kept: the chosen character's, or the machine's with none chosen. */
 function settingsKey(): string {
   const id = chosenCharacter();
   return id === null ? SETTINGS_KEY : charKey(id, 'settings');
+}
+
+/** The fonts the lettering may be set in (Options.font). */
+export type FontChoice = 'sixtyfour' | 'legible' | 'dyslexic' | 'dos';
+export const FONTS: FontChoice[] = ['sixtyfour', 'legible', 'dyslexic', 'dos'];
+
+/**
+ * What the Gameplay and Appearance lines say, in a game's own words where they differ from Ultima V's (as AudioWords
+ * the Audio lines'): each Rules choice's note, the Interface line's under Enhanced ('standard') and Retro
+ * ('original'), the Status letters line's, each Font's.
+ */
+export interface SettingWords {
+  rules?: Partial<Record<Rules, string>>;
+  interface?: Partial<Record<TileSet, string>>;
+  statusLetters?: string;
+  font?: Partial<Record<FontChoice, string>>;
+}
+/** The game's own words for the settings' notes (useSettingWords); none, Ultima V's. */
+let ownSettingWords: SettingWords = {};
+/** The settings' notes this game says otherwise than Ultima V (its entry's, as useAudioWords); null, Ultima V's. */
+export function useSettingWords(words: SettingWords | null): void {
+  ownSettingWords = words ?? {};
+}
+/** The game's own words for the settings' notes, where it gives them; empty for Ultima V's (menu.ts). */
+export function settingWords(): SettingWords {
+  return ownSettingWords;
 }
 
 export const DEFAULTS: Options = {
@@ -250,8 +344,6 @@ export const DEFAULTS: Options = {
   pcScanlines: true,
   tileSet: 'standard',
   tiles: 'modern-pc',
-  pcTiles: 'pc-ega',
-  outlines: true,
   soundChoice: 'classical',
   musicLevel: 6,
   effectsLevel: 8,
@@ -262,6 +354,7 @@ export const DEFAULTS: Options = {
   input: 'controller',
   autoPause: false,
   statusLetters: false,
+  font: 'sixtyfour',
   dialog: 'play',
   batterySaver: false,
   snapTargets: true,
@@ -322,9 +415,19 @@ export function normaliseOptions(from: Saved): Partial<Options> {
   const old = saved as Record<string, unknown>;
   for (const key of ['poison', 'effects', 'starvation', 'balancedXp', 'throwing', 'combat']) delete old[key];
   if (saved.rules !== undefined && !RULES.includes(saved.rules)) delete saved.rules;
-  // A set this build does not have (Modern U3, gone 2026-09-30): the default.
-  if (saved.tiles !== undefined && !TILES.includes(saved.tiles)) delete saved.tiles;
-  if (saved.pcTiles !== undefined && !PC_TILES.includes(saved.pcTiles)) delete saved.pcTiles;
+  // A set this build does not have (Modern U3, gone 2026-09-30): the default. One a game offers not (useLooks) is put
+  // to its first when loaded (lookOffered).
+  if (saved.tiles !== undefined && !ALL_TILES.includes(saved.tiles)) delete saved.tiles;
+  // Outlines no setting now (2026-11-14): Remastered's people and creatures always have them.
+  delete (saved as Record<string, unknown>).outlines;
+  // One Tiles setting now, for either interface (2026-11-14): a player on Retro keeps the set they see (once their
+  // PC (1988) look's own choice), and Retro never has Remastered - PC EGA, the set it is drawn from, in its place.
+  const pcTiles = (saved as Record<string, unknown>).pcTiles as PcTiles | undefined;
+  delete (saved as Record<string, unknown>).pcTiles;
+  if (saved.tileSet === 'original') {
+    if (pcTiles !== undefined && PC_TILES.includes(pcTiles)) saved.tiles = pcTiles;
+    if (saved.tiles === undefined || saved.tiles === 'modern-pc') saved.tiles = 'pc-ega';
+  }
   if (saved.dialog !== undefined && !DIALOGS.includes(saved.dialog)) delete saved.dialog;
   if (saved.batterySaver !== undefined && typeof saved.batterySaver !== 'boolean') delete saved.batterySaver;
   if (saved.snapTargets !== undefined && typeof saved.snapTargets !== 'boolean') delete saved.snapTargets;
@@ -333,6 +436,9 @@ export function normaliseOptions(from: Saved): Partial<Options> {
   // Settings from when one Scanlines served both looks: a player already in the PC (1988) look keeps what they
   // see; the rest find them on there the first time they switch.
   if (saved.pcScanlines === undefined && saved.tileSet === 'original') saved.pcScanlines = saved.scanlines ?? DEFAULTS.scanlines;
+  // Settings from before Font: a player in the PC (1988) look keeps its letters, the game's own (DOS).
+  if (saved.font !== undefined && !FONTS.includes(saved.font)) delete saved.font;
+  if (saved.font === undefined && saved.tileSet === 'original') saved.font = 'dos';
   return saved as Partial<Options>;
 }
 
@@ -343,11 +449,18 @@ export function normaliseOptions(from: Saved): Partial<Options> {
 export function loadOptions(): Options {
   try {
     const raw = kept()?.getItem(settingsKey()) ?? kept()?.getItem(SETTINGS_KEY);
-    if (raw) return { ...DEFAULTS, ...normaliseOptions(JSON.parse(raw) as Saved) };
+    if (raw) return lookOffered({ ...DEFAULTS, ...normaliseOptions(JSON.parse(raw) as Saved) });
   } catch {
     // Private windows and blocked storage: the defaults will do.
   }
-  return { ...DEFAULTS };
+  return lookOffered({ ...DEFAULTS });
+}
+
+/** A look the game does not offer (useLooks) under the interface chosen: its first in its place. Ultima V's, kept. */
+function lookOffered(o: Options): Options {
+  const looks = looksOffered(o.tileSet);
+  if (!looks.includes(o.tiles)) o.tiles = looks[0];
+  return o;
 }
 
 export function saveOptions(o: Options): void {

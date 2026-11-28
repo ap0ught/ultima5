@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { aim, attackCommand, cycleSnap, placeCombatant, snapMark, snapTarget, snapTargets } from '../src/game/combat.ts';
+import { aim, attackCommand, cycleSnap, placeCombatant, rememberFoe, snapMark, snapTarget, snapTargets } from '../src/game/combat.ts';
 import { CF, type Game } from '../src/game/game.ts';
 import { K, Pad } from '../src/game/io.ts';
 import { asPad } from '../src/game/input.ts';
-import { gameplayLines, settingLines } from '../src/game/menu.ts';
+import { gameplayLines } from '../src/game/menu.ts';
 import { journeyOnward } from '../src/game/run.ts';
 import { newGame } from './helpers.ts';
+import { actorList } from '../src/game/actors.ts';
 
 /**
  * Snap targets (the port's): the foe a snap attack (X, Snap attacks on) opens on - the nearest the first hand reaches,
@@ -21,7 +22,7 @@ describe('snap targets', () => {
     const { g, p } = newGame(1);
     journeyOnward(g);
     for (const c of g.combat) c.flags = 0;
-    for (const a of g.s.actors) a.tile = a.anim = 0;
+    for (const a of actorList(g)) a.tile = a.anim = 0;
     const rat = g.data.table(0x18b6, 0x30).findIndex((n) => /GIANT RATS/.test(n));
     const me = placeCombatant(g, 0, 1, 5, 5, 0);
     const m = g.s.members[g.combat[me].who];
@@ -35,6 +36,7 @@ describe('snap targets', () => {
     });
     g.s.combatTurn = me;
     g.snapMemory.fill(-1);
+    g.snapByHand.fill(false);
     return { g, p, me, at };
   };
   const prompt = (g: Game): void => {
@@ -50,6 +52,53 @@ describe('snap targets', () => {
     // A sword reaches only its neighbours.
     const sword = field(SHORT_SWORD, [8, 5, 5], [6, 5, 9], [5, 6, 3]);
     expect(snapTargets(sword.g, sword.me)).toEqual([sword.at[2], sword.at[1]]);
+  });
+
+  it("passes over a foe the field hides - a room's dark, walled off till a trigger opens it", () => {
+    const { g, me, at } = field(BOW, [5, 6, 1], [5, 7, 2], [5, 9, 3]);
+    g.combatMap[6 * 32 + 5] = 0xff; // the dark: whoever stands there is not drawn (world.ts overlayActors)
+    g.combatMap[7 * 32 + 5] = 0x87;
+    expect(snapTargets(g, me)).toEqual([at[2]]);
+    expect(snapTarget(g, me)).toBe(at[2]);
+    // Opened (the trigger lays floor over the dark), it is a target like any other.
+    g.combatMap[6 * 32 + 5] = 0x44;
+    expect(snapTarget(g, me)).toBe(at[0]);
+  });
+
+  it('keeps a foe in the dark chosen with the crosshair as the snap target, till LB/RB step off it', () => {
+    const { g, me, at } = field(BOW, [5, 6, 1], [5, 9, 3]);
+    g.combatMap[6 * 32 + 5] = 0xff;
+    expect(snapTarget(g, me)).toBe(at[1]);
+    // Remembered, but not chosen by hand (a snap attack's): still passed over.
+    g.snapMemory[me] = at[0];
+    expect(snapTarget(g, me)).toBe(at[1]);
+    // Chosen by hand: theirs in the dark, and a snap attack striking it again keeps it so.
+    rememberFoe(g, me, at[0], true);
+    expect(snapTargets(g, me)).toEqual([at[0], at[1]]);
+    expect(snapTarget(g, me)).toBe(at[0]);
+    rememberFoe(g, me, at[0]);
+    expect(snapTarget(g, me)).toBe(at[0]);
+    // Stepped off with the shoulders, it is let go: they step only between foes in sight.
+    cycleSnap(g, 1);
+    expect(snapTarget(g, me)).toBe(at[1]);
+    cycleSnap(g, 1);
+    expect(snapTarget(g, me)).toBe(at[1]);
+  });
+
+  it('makes the foe in the dark aimed at by hand with Attack the snap target after', async () => {
+    const { g, p, me, at } = field(BOW, [5, 2, 200], [5, 9, 200]);
+    g.combatMap[2 * 32 + 5] = 0xff;
+    g.autoAim = false;
+    // The aim starts on the foe in sight (5, 9), and is moved up to the one in the dark.
+    p.keys.push(...Array<number>(7).fill(K.Up), K.Enter);
+    await attackCommand(g, me, 1);
+    expect(g.snapMemory[me]).toBe(at[0]);
+    expect(g.snapByHand[me]).toBe(true);
+    expect(snapTarget(g, me)).toBe(at[0]);
+    // And the next aim starts on it.
+    p.keys.push(K.Escape);
+    await aim(g, me, 8);
+    expect([g.s.crossX, g.s.crossY]).toEqual([5, 2]);
   });
 
   it('passes over the dead, the charmed and the invisible', () => {
@@ -157,14 +206,14 @@ describe('snap targets', () => {
     expect(g.combat[at[0]].hp).toBe(1); // the nearest untouched
     expect(g.snapMemory[me]).toBe(at[1]);
   });
-  it('has Snap targets in Settings, on to begin with, and Snap attacks in Gameplay - each line within the menu', async () => {
+  it('has Snap targets beside Snap attacks in Gameplay, on to begin with - each line within the menu', async () => {
     const { DEFAULTS } = await import('../src/game/settings.ts');
     expect(DEFAULTS.snapTargets).toBe(true);
     const { g } = newGame();
     const line = (lines: { label: string }[], name: string) => lines.find((l) => l.label.startsWith(name))!;
     for (const on of [true, false]) {
       g.options.snapTargets = g.options.autoAim = on;
-      for (const label of [line(settingLines(g), 'Snap targets').label, line(gameplayLines(g), 'Snap attacks').label]) {
+      for (const label of [line(gameplayLines(g), 'Snap targets').label, line(gameplayLines(g), 'Snap attacks').label]) {
         expect(label).toMatch(on ? /: On$/ : /: Off$/);
         expect(label.length + 2, label).toBeLessThanOrEqual(21); // after the row's letter and its space (menu.ts row)
       }

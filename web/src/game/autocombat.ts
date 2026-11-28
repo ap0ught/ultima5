@@ -6,7 +6,9 @@
  * strike a foe in reach (with the weapon's reach), aim a missile at the
  * nearest in range, else close with the nearest foe, stepping round
  * whatever blocks the way; with the field won, leave it. All plays every
- * such turn, and any key pressed hands the party back. Allies plays every
+ * such turn, until B is pressed twice in quick succession or Auto combat is
+ * changed in the Pause menu (Start, Select, Escape); any other key pressed
+ * meanwhile is let go. Allies plays every
  * one but the Avatar's - the other members, and the creatures summoned or
  * charmed to the party's side - while the player plays the Avatar: keys
  * are the player's then, and one pressed in an ally's turn is let go; the
@@ -15,12 +17,27 @@
  * 1988, and let alone with the Modern, the charm wearing off.
  */
 
-import { actorTileAtRev, treasureLies } from './actors.ts';
-import { arenaFree, autoPlaysTurn, avatarAt, canStrike, combatantAt, distance, keepsLastThrown, onMonsterSide } from './combat.ts';
+import { actor, actorTileAtRev, treasureLies } from './actors.ts';
+import {
+  arenaFree,
+  autoPlaysTurn,
+  avatarAt,
+  canStrike,
+  combatantAt,
+  creatureReach,
+  distance,
+  keepsLastThrown,
+  onMonsterSide,
+  snapTarget,
+  snapTargets,
+  aimableFoes,
+} from './combat.ts';
 import { autoTitle } from './frame.ts';
 import { CF, Game } from './game.ts';
 import { K } from './io.ts';
-import { eased, saveOptions } from './settings.ts';
+import { eased } from './settings.ts';
+import { setAutoCombat } from './solo.ts';
+import { fieldWon } from './turn.ts';
 import { armsKind, handsOf, planSwitch } from './switchWeapon.ts';
 import { THROWN, unloaded } from './zstats.ts';
 import { T } from './tiles.ts';
@@ -46,11 +63,6 @@ const MAX_AIMING = 40;
 const reach = (x1: number, y1: number, x2: number, y2: number): number => distance(x1, y1, x2, y2);
 /** Beside: next to it, the diagonals too. */
 const beside = (x1: number, y1: number, x2: number, y2: number): boolean => Math.max(Math.abs(x1 - x2), Math.abs(y1 - y2)) <= 1;
-
-/** How far a creature's own blow reaches (combat.ts attackWith, D_159c): a neighbour, or its missile's range. */
-function creatureReach(g: Game, kind: number): number {
-  return Math.max(1, g.data.bytes(0x159c, 0x30)[kind] ?? 1);
-}
 
 /**
  * Whether member combatant `me` should Switch Weapon now: from a ranged weapon with a foe beside them (where a
@@ -86,16 +98,12 @@ function avatarActs(g: Game): boolean {
 }
 
 /**
- * The fight going nowhere, or somewhere only the player can take it: All is turned off (saved so), and the player
- * plays from here; Allies is held for the rest of this fight, and is there for the next.
+ * The fight going nowhere, or somewhere only the player can take it: auto combat, All or Allies, is held for the rest
+ * of this fight, the player playing from here, and is there for the next (issue #49) - changed in the Pause menu, it
+ * plays again at once (solo.ts setAutoCombat).
  */
 function handBack(g: Game): void {
-  if (g.options.autoCombat === 'allies') {
-    g.autoHeld = true;
-    return;
-  }
-  g.options.autoCombat = 'off';
-  saveOptions(g.options);
+  g.autoHeld = true;
 }
 
 /** How soon after a B in a turn auto combat played a second B turns it off (ms): a double press. */
@@ -120,11 +128,12 @@ async function keysPressed(g: Game, interrupt?: AutoInterrupt): Promise<boolean>
       return g.options.autoCombat === 'off' || !autoPlaysTurn(g);
     }
     if (what !== 'back') continue;
-    const now = g.p.now?.() ?? 0;
+    // Timed by its press, not by when it is read: two Bs pressed quickly while the foes moved, the first read before
+    // they did and the second after, are a double press all the same (issue #40).
+    const now = g.p.pressedAt?.() ?? g.p.now?.() ?? 0;
     if (now - g.autoBackAt < BACK_TWICE_MS) {
       g.autoBackAt = -Infinity;
-      g.options.autoCombat = 'off';
-      saveOptions(g.options);
+      setAutoCombat(g, 'off');
       while (g.p.pollKey() !== 0);
       if (g.text.win.x !== 0) g.printChar('\n');
       g.print('Auto combat off\n');
@@ -136,6 +145,21 @@ async function keysPressed(g: Game, interrupt?: AutoInterrupt): Promise<boolean>
 }
 
 /**
+ * The player's keys heeded between turns (combat.ts combatLoop, after each turn - the foes' as well), where auto
+ * combat plays every turn on the party's side - All, or Allies with the Avatar fallen - so a Pause, or B twice, acts as
+ * soon as the turn in progress ends, not at the party's next turn, a fight with many foes later (issue #40). With
+ * Allies and the Avatar standing the keys are left waiting, for the Avatar's own turn.
+ */
+export async function heedKeys(g: Game, interrupt: AutoInterrupt): Promise<void> {
+  const mode = g.options.autoCombat;
+  const avatar = avatarAt(g);
+  const standing = avatar >= 0 && (g.combat[avatar].flags & CF.Dead) === 0;
+  // Handed back for the fight (handBack): the keys are the player's.
+  if (mode === 'off' || g.autoHeld || (mode === 'allies' && standing)) return;
+  await keysPressed(g, interrupt);
+}
+
+/**
  * The key auto combat presses now, or 0 to leave it to the player. `interrupt` says what each key the player pressed
  * meanwhile is (keysPressed): a key held for the Avatar's own turn, with Allies, is left for it.
  */
@@ -143,7 +167,8 @@ export async function autoKey(g: Game, interrupt?: AutoInterrupt): Promise<numbe
   const s = g.s;
   const allies = g.options.autoCombat === 'allies';
   // With Allies the player plays the Avatar, the keys theirs: nothing is taken from them on the Avatar's turn.
-  if (allies && (s.combatTurn > 0x1f || !autoPlaysTurn(g))) return 0;
+  // Handed back for the fight (handBack), the turns are the player's, All's as Allies'.
+  if (g.autoHeld || (allies && (s.combatTurn > 0x1f || !autoPlaysTurn(g)))) return 0;
   if (await keysPressed(g, interrupt)) return 0;
   if (s.combatTurn > 0x1f) return 0;
   const me = g.combat[s.combatTurn];
@@ -170,15 +195,20 @@ export async function autoKey(g: Game, interrupt?: AutoInterrupt): Promise<numbe
       handBack(g);
       return K.Escape;
     }
+    // A creature on the party's side looses at its snap target (combat.ts snapTarget): a foe along a clear line for
+    // what it throws, spits or breathes, not the nearest foe the aim starts on - which may stand behind a rock that
+    // takes the shot, turn after turn. A member at a foe the weapon aimed reaches along a clear line (aimableFoes):
+    // the one it struck last while it is one, else the nearest - not where the aim began (issue #40).
+    const pick = member ? memberAim(g, s.combatTurn, spared) : snapTarget(g, s.combatTurn);
     // Loosed only at a foe: not at a creature summoned or charmed to the party's side the crosshair lies on or passes.
     const on = combatantAt(g, s.crossX, s.crossY);
-    if (on >= 0 && on !== s.combatTurn && onMonsterSide(g, on) && !spared(on)) return K.Enter;
+    if (on >= 0 && on !== s.combatTurn && onMonsterSide(g, on) && !spared(on) && (pick < 0 || on === pick)) return K.Enter;
     const range = !member
       ? creatureReach(g, me.who)
       : s.weapon === 0xff || s.weapon === 0 || keepsLastThrown(g, s.weapon)
         ? 1
         : Math.max(1, g.data.bytes(0x1664, 0x38)[s.weapon] ?? 1);
-    const f = foes.find((c) => reach(c.x, c.y, me.x, me.y) <= range);
+    const f = pick >= 0 ? g.combat[pick] : foes.find((c) => reach(c.x, c.y, me.x, me.y) <= range);
     if (!f) return K.Escape;
     const dx = Math.sign(f.x - s.crossX);
     const dy = Math.sign(f.y - s.crossY);
@@ -211,12 +241,12 @@ export async function autoKey(g: Game, interrupt?: AutoInterrupt): Promise<numbe
     }
     // Treasure on the field is the player's to open or to leave (a chest may be trapped): the party waits for
     // them, and auto combat is still on for the next fight.
-    if (s.battleWon !== 0 && treasureLies(g)) {
+    if (fieldWon(g) && treasureLies(g)) {
       if (!toldOfTreasure) g.print('(treasure lies here)\n');
       toldOfTreasure = true;
       return 0;
     }
-    return s.battleWon !== 0 ? K.Escape : K.Space;
+    return fieldWon(g) ? K.Escape : K.Space;
   }
   toldOfTreasure = false;
   // The fight going anywhere: the foes' hit points and number lower than at the last party turn that lowered them.
@@ -244,12 +274,17 @@ export async function autoKey(g: Game, interrupt?: AutoInterrupt): Promise<numbe
   }
   // A member strikes where Attack would find a foe for one of their hands (combat.ts canStrike: a shot or a throw
   // only along a clear line) - else, as with a weapon reaching no foe, its aim backed out of again and again; a
-  // creature on the party's side by its reach.
+  // creature on the party's side where it has a snap target (combat.ts snapTargets: a neighbour, or what it throws
+  // within its reach along a clear line), or the nearest foe is one of the party charmed against it (no snap target
+  // ever) within its reach.
   const targets = foes.map((c) => g.combat.indexOf(c));
-  if (member ? canStrike(g, s.combatTurn, targets) : beside(f.x, f.y, me.x, me.y) || d <= creatureReach(g, me.who)) return 0x41;
+  const creatureStrikes = (): boolean =>
+    snapTargets(g, s.combatTurn).length > 0 ||
+    ((f.flags & CF.Player) !== 0 && (beside(f.x, f.y, me.x, me.y) || d <= creatureReach(g, me.who)));
+  if (member ? canStrike(g, s.combatTurn, targets) : creatureStrikes()) return 0x41;
   // The way to the nearest foe that can be reached, round whatever is in between (a ship's rail, a plank, a
   // wall): the first step of it. Where no foe can be reached, the greedy step of old, which at least keeps moving.
-  const step = firstStep(g, me.x, me.y, s.actors[me.actor].tile, foes, member);
+  const step = firstStep(g, me.x, me.y, actor(g, me.actor).tile, foes, member);
   if (step !== 0) {
     stuck = 0;
     const [dx, dy] = STEPS.get(step) ?? [0, 0];
@@ -262,12 +297,18 @@ export async function autoKey(g: Game, interrupt?: AutoInterrupt): Promise<numbe
   stuck = place === lastPlace ? stuck + 1 : 0;
   lastPlace = place;
   // Hemmed in (the party's own on every side, water beyond): each way tried once, a blocked step costing no turn,
-  // then the turn passed - else the same member tries the four ways for ever.
-  if (stuck > 4) {
+  // then the turn passed - else the same member tries the four ways for ever. Never the way off the field, where a
+  // step leaves the fight (combat.ts movePlayer): a member on a dungeon room's edge, its foes behind a wall, walked out
+  // of the room (issue #49).
+  const ways = [K.Up, K.Right, K.Down, K.Left].filter((k) => {
+    const [sx, sy] = STEPS.get(k) ?? [0, 0];
+    return onField(me.x + sx, me.y + sy);
+  });
+  if (stuck > ways.length) {
     stuck = 0;
     return K.Space;
   }
-  if (stuck > 0) return [K.Up, K.Right, K.Down, K.Left][stuck % 4];
+  if (stuck > 0) return ways[stuck % ways.length];
   const dx = Math.sign(f.x - me.x);
   const dy = Math.sign(f.y - me.y);
   return Math.abs(f.y - me.y) >= Math.abs(f.x - me.x) && dy ? (dy < 0 ? K.Up : K.Down) : dx < 0 ? K.Left : K.Right;
@@ -280,6 +321,9 @@ const STEPS = new Map<number, [number, number]>([
   [K.Down, [0, 1]],
   [K.Left, [-1, 0]],
 ]);
+
+/** Whether (x, y) is on the field: a step off it leaves the fight. */
+const onField = (x: number, y: number): boolean => x >= 0 && y >= 0 && x <= 0xa && y <= 0xa;
 
 /** The rocks a fallen gargoyle leaves at (x, y), with no one on them: a member Klimbs onto them (combat.ts klimb). */
 function rubble(g: Game, x: number, y: number): boolean {
@@ -322,4 +366,14 @@ function firstStep(g: Game, x: number, y: number, tile: number, foes: { x: numbe
     }
   }
   return 0;
+}
+
+/**
+ * The foe a member's blow is aimed at by auto combat: one the weapon being aimed reaches along a clear line
+ * (aimableFoes), not one spared - the foe last struck while it is one, else the nearest; -1 for none.
+ */
+function memberAim(g: Game, i: number, spared: (j: number) => boolean): number {
+  const list = aimableFoes(g, i, g.s.weapon).filter((j) => !spared(j));
+  if (list.includes(g.snapMemory[i])) return g.snapMemory[i];
+  return list[0] ?? -1;
 }

@@ -7,13 +7,13 @@
  */
 
 import { ViewGlide } from './viewGlide.ts';
-import { Holds } from './holds.ts';
+import { Holds, losesKeyUps } from './holds.ts';
 import { signInk, tinted } from './colours.ts';
 import type { Font } from '../data/font.ts';
 import type { Appearance } from '../game/appearance.ts';
 import { K, type Draw, type Effects, type HarpView, type Platform, type Sound } from '../game/io.ts';
 import { bitPicture, picture, type Picture } from '../data/images.ts';
-import { TileAnimator } from './animate.ts';
+import { TileAnimator, type TileEffects } from './animate.ts';
 import { menuUp } from './pageMenu.ts';
 import {
   colourRGBA,
@@ -37,9 +37,11 @@ import {
   type Snapshot,
   type Words,
 } from './framebuffer.ts';
-import { type PictureKind, restyle, twice, type WallOf } from './standardPictures.ts';
-import type { Tiles } from '../game/settings.ts';
+import { doubled, type PictureKind, restyle, toned, type WallOf } from './standardPictures.ts';
+import { frameFor, mapArtFor, pieceFileOf, portDungeon, signRunes, signStyleFor, type Skin, SkinOvers } from './skins.ts';
+import type { FontChoice, Tiles } from '../game/settings.ts';
 import type { StandardArt } from './standardArt.ts';
+import type { InTwos } from './inTwos.ts';
 import { setChoice, setProse, setSteps, type Measure, type Run, type RunFace } from './storyText.ts';
 import { Text, type TextTarget } from './text.ts';
 
@@ -88,17 +90,37 @@ const GLYPH_SIDE = 8 * HI;
  * figures - and a rune's English as it is read - and Britannian Runes II for the runes (its maker unknown; from The
  * Almighty Guru's Game Font Database, https://www.thealmightyguru.com/GameFonts/Series-Ultima.html); each set at
  * the display's own size over its text cell, filling `share` of it; `bold`, the outline thickened by that share of the
- * size (Sixtyfour has the one weight).
+ * size (Sixtyfour has the one weight); `weight`, the weight a font of several is set in, `weights` the range its file
+ * holds.
  */
-const FACES: Record<Face, { family: string; file: string; share: number; bold: number }> = {
+type FaceSpec = { family: string; file: string; share: number; bold: number; weight?: number; weights?: string };
+const FACES: Record<Face, FaceSpec> = {
   mono: { family: 'U5 Letters', file: 'Sixtyfour.ttf', share: 0.88, bold: 0.054 },
   runes: { family: 'U5 Runes', file: 'BritannianRunesII.ttf', share: 0.86, bold: 0 },
   // Not a font: the game's own symbols, filled from their outlines (symbolPath).
   symbol: { family: '', file: '', share: 1, bold: 0 },
 };
 
-/** The family a run of words is set in: the story's body or initials, or the game's lettering (FACES.mono). */
-const runFamily = (face: RunFace): string => (face === 'body' ? BODY_FACE : face === 'initial' ? INITIAL_FACE : FACES.mono.family); // 'mono' and 'capital' alike
+/**
+ * The fonts the lettering may be set in besides SixtyFour (FACES.mono), for reading (Appearance > Font): Legible,
+ * Atkinson Hyperlegible Mono (the Braille Institute's), in its ExtraBold - the file holds every weight, ExtraLight its
+ * own - to stand as heavy as Sixtyfour; Dyslexic, OpenDyslexic Mono. The story pages take them too.
+ */
+const READING: Record<'legible' | 'dyslexic', FaceSpec> = {
+  legible: { family: 'U5 Legible', file: 'AtkinsonHyperlegibleMono.ttf', share: 0.9, bold: 0, weight: 800, weights: '200 800' },
+  dyslexic: { family: 'U5 Dyslexic', file: 'OpenDyslexicMono-Regular.otf', share: 0.92, bold: 0 },
+};
+/**
+ * The lettering in the font chosen (Appearance > Font) for a box of the page's own (nameBox.ts): its CSS family -
+ * SixtyFour after a reading font, for a letter it has not got - its weight, and its share of a text cell; SixtyFour's
+ * for DOS, which a font cannot draw.
+ */
+export function letterFace(font: FontChoice): { family: string; weight: number; share: number } {
+  const spec = font === 'legible' || font === 'dyslexic' ? READING[font] : FACES.mono;
+  const family = spec === FACES.mono ? `"${spec.family}"` : `"${spec.family}", "${FACES.mono.family}"`;
+  return { family, weight: spec.weight ?? 400, share: spec.share };
+}
+
 /** The dark box the gypsy's question stands on over the smoke (storyText.ts setChoice): the smoke still seen through. */
 const PANEL = 'rgba(0, 0, 0, 0.72)';
 
@@ -165,7 +187,7 @@ export class Screen implements Platform {
   readonly draw: Draw;
   readonly fx: Effects;
   sound: Sound = new Silence();
-  private readonly animator: TileAnimator;
+  private readonly animator: TileEffects;
   private readonly ctx: CanvasRenderingContext2D;
   private readonly image: ImageData;
   /** The colour page as drawn (1280 by 800), and it grown by a whole number where the display is more than twice it. */
@@ -174,11 +196,19 @@ export class Screen implements Platform {
   /** The canvas's size in the display's own pixels, as last fitted to the window. */
   private wanted: [number, number] = [HI_WIDTH, HI_HEIGHT];
   private readonly keys: number[] = [];
+  /** When each key waiting was pushed (performance.now), in step with `keys`; and when the key last taken was. */
+  private readonly keyTimes: number[] = [];
+  private takenAt = 0;
   private waiter: ((k: number) => void) | null = null;
   /** Called on every key (audio unlocks from a gesture). */
   onKey: (() => void) | null = null;
-  /** Whether a held key's auto-repeat is dropped: a key standing in for a controller's button, which never repeats. */
+  /**
+   * Whether a held key's repeat is dropped, asked at each: a key standing in for a controller's button, which repeats
+   * only where the button would (Pass, GameCore.passRepeats).
+   */
   dropRepeat: ((k: number) => boolean) | null = null;
+  /** Two ways held on a ship, two at a time (inTwos.ts, issue #40): every key the game is given passes it. */
+  inTwos: InTwos | null = null;
   /**
    * Keys held down, repeating at Max input's pace while the game waits (holds.ts): the keyboard's, and the touch
    * pad's (pageHooks.ts). A new scene breaks them, and drops the keys queued.
@@ -199,6 +229,8 @@ export class Screen implements Platform {
     readonly canvas: HTMLCanvasElement,
     tiles: Uint8Array,
     fonts: Font[],
+    /** What animates the tiles in place: Ultima V's effects (animate.ts) unless another game's are given. */
+    animator: (tiles: Uint8Array) => TileEffects = (t) => new TileAnimator(t),
   ) {
     // What the canvas shows (the boot screen at the display's size, or the loading notice) stays until the game first
     // draws: it is not sized here (sizing a canvas clears it, even to the size it has), only as it is shown (show).
@@ -223,7 +255,7 @@ export class Screen implements Platform {
     if (typeof ResizeObserver !== 'undefined') new ResizeObserver(fit).observe(canvas);
     window.addEventListener('resize', fit);
     fit();
-    this.animator = new TileAnimator(tiles);
+    this.animator = animator(tiles);
     const fb = this.fb;
     // What each marked row read when its marks were set: a mark shows only while its row still does.
     const markLines = new Map<number, string>();
@@ -323,6 +355,7 @@ export class Screen implements Platform {
       },
       aim: (x, y, mark, small) => fb.aim(TILE_X + x * 16, TILE_Y + y * 16, performance.now(), mark, small),
       warn: (x, y) => fb.warn(TILE_X + x * 16, TILE_Y + y * 16),
+      mask: (boxes) => fb.mask(boxes),
       burst: (x, y, frame, magic) => {
         if (this.look === 'standard') fb.burst(x, y, frame, magic);
       },
@@ -330,17 +363,21 @@ export class Screen implements Platform {
         if (this.look === 'standard') fb.spellPulse(square);
       },
       unpulse: () => fb.uncover(),
-      chrome: (on, fromRow = 0, only) => {
+      chrome: (on, fromRow = 0, only, tone) => {
         // A dialog's own frame is added to what is copper already (the title menu's box below it, a question over
-        // Settings at the title); the screen's copper set anew lets them all go.
+        // Settings at the title), in its own tone where it has one; the screen's copper set anew lets them all go.
         if (only) {
-          if (!this.inGame) [fb.chromeFrom, fb.chromeAlso] = [HEIGHT, []];
+          if (!this.inGame) [fb.chromeFrom, fb.chromeAlso, fb.chromeToned] = [HEIGHT, [], []];
           fb.chromeAlso = [...fb.chromeAlso.filter((r) => r.join() !== only.join()), only];
+          fb.chromeToned = fb.chromeToned.filter((r) => r.at.join() !== only.join());
+          if (tone) fb.chromeToned.push({ at: only, tone });
+          fb.dirty = true;
           this.inGame = true;
           this.theme();
           return;
         }
         fb.chromeAlso = [];
+        fb.chromeToned = [];
         this.inGame = on;
         fb.chromeFrom = fromRow;
         this.theme();
@@ -390,6 +427,8 @@ export class Screen implements Platform {
     );
     this.loadStoryFonts();
     this.loadLetterFonts();
+    // Where a key-up may be lost (Android), a key held repeats only while the system's own repeats say it is down.
+    const keyUpsLost = losesKeyUps(navigator.userAgent);
     window.addEventListener('keydown', (e) => {
       if (e.metaKey || e.altKey) return;
       // Typing in a box of the page's own (a name, a pasted save) is the box's.
@@ -402,7 +441,8 @@ export class Screen implements Platform {
       // held.
       if (e.repeat) return this.holds.seen(`key:${e.code}`);
       this.push(k, true);
-      if (!this.dropRepeat?.(k)) this.holds.hold(`key:${e.code}`, () => this.push(k, true, true), true);
+      // Whether it repeats is asked at each repeat (dropRepeat), as it may change while the key is held.
+      this.holds.hold(`key:${e.code}`, () => void (this.dropRepeat?.(k) || this.push(k, true, true)), keyUpsLost);
     });
     window.addEventListener('keyup', (e) => this.holds.letGo(`key:${e.code}`));
     // Out of the window, its key-ups go elsewhere.
@@ -545,7 +585,7 @@ export class Screen implements Platform {
         ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
         continue;
       }
-      ctx.font = `${run.size}px "${runFamily(run.face)}"`;
+      ctx.font = this.runFont(run.size, run.face);
       ctx.fillStyle = `#${run.colour.toString(16).padStart(6, '0')}`;
       ctx.fillText(run.text, run.x, run.y);
     }
@@ -677,7 +717,42 @@ export class Screen implements Platform {
   /** Whether the lettering's faces are to hand; until they are, the glyphs are drawn on the colour page as before. */
   private letterFonts = false;
   /** Each face's width and height to its size (a letter's advance, a capital's height), measured once loaded. */
-  private readonly metrics = new Map<Face, { advance: number; cap: number }>();
+  private readonly metrics = new Map<string, { advance: number; cap: number }>();
+  /** The lettering's font (Appearance > Font, setFont): any of them in either look. */
+  private font: FontChoice = 'sixtyfour';
+
+  /** The font chosen (Options.font): the letters set again in it, the story pages too where it is one for reading. */
+  setFont(font: FontChoice): void {
+    if (font === this.font) return;
+    this.font = font;
+    this.theme();
+  }
+
+  /** The reading font chosen, Legible or Dyslexic, once loaded; else null. */
+  private reading(): FaceSpec | null {
+    return this.letterFonts && (this.font === 'legible' || this.font === 'dyslexic') ? READING[this.font] : null;
+  }
+
+  /** A face as it is set: the lettering's ('mono') in the font chosen - SixtyFour's for DOS, which a font cannot draw. */
+  private spec(face: Face): FaceSpec {
+    return face === 'mono' ? (this.reading() ?? FACES.mono) : FACES[face];
+  }
+
+  /** The CSS font of a face at `size`: SixtyFour after it, for a letter the font chosen has not got (an arrow). */
+  private faceFont(spec: FaceSpec, size: number): string {
+    const w = spec.weight ? `${spec.weight} ` : '';
+    return spec === FACES.mono ? `${size}px "${spec.family}"` : `${w}${size}px "${spec.family}", "${FACES.mono.family}"`;
+  }
+
+  /**
+   * The CSS font of a run of the story's words: the period's faces (the body's, its initials), the lettering's for the
+   * rest - or, with a font for reading chosen, all of it in that.
+   */
+  private runFont(size: number, face: RunFace): string {
+    const reading = this.reading();
+    if (reading) return this.faceFont(reading, size);
+    return `${size}px "${face === 'body' ? BODY_FACE : face === 'initial' ? INITIAL_FACE : FACES.mono.family}"`;
+  }
 
   /** Settled once the lettering's faces have loaded, or failed to (main.ts waits on it before the game draws). */
   lettersLoaded: Promise<void> = Promise.resolve();
@@ -685,18 +760,21 @@ export class Screen implements Platform {
   private loadLetterFonts(): void {
     if (typeof FontFace === 'undefined' || typeof document === 'undefined') return;
     const base = `${import.meta.env.BASE_URL}fonts/`;
-    const faces = Object.values(FACES)
+    const faces = [...Object.values(FACES), ...Object.values(READING)]
       .filter((f) => f.file)
-      .map((f) => new FontFace(f.family, `url(${base}${f.file})`));
+      .map((f) => new FontFace(f.family, `url(${base}${f.file})`, f.weights ? { weight: f.weights } : {}));
     this.lettersLoaded = Promise.all(faces.map((f) => f.load()))
       .then((loaded) => {
         for (const f of loaded) document.fonts.add(f);
         const ctx = document.createElement('canvas').getContext('2d');
         if (!ctx) return;
-        for (const [face, f] of Object.entries(FACES) as [Face, (typeof FACES)[Face]][]) {
+        for (const f of [...Object.values(FACES), ...Object.values(READING)]) {
           if (!f.file) continue;
-          ctx.font = `100px "${f.family}"`;
-          this.metrics.set(face, { advance: ctx.measureText('M').width / 100, cap: ctx.measureText('H').actualBoundingBoxAscent / 100 });
+          ctx.font = `${f.weight ? `${f.weight} ` : ''}100px "${f.family}"`;
+          this.metrics.set(f.family, {
+            advance: ctx.measureText('M').width / 100,
+            cap: ctx.measureText('H').actualBoundingBoxAscent / 100,
+          });
         }
         this.letterFonts = true;
         this.theme();
@@ -704,10 +782,38 @@ export class Screen implements Platform {
       .catch(() => undefined);
   }
 
+  /**
+   * The game's turning cursor (input.ts: glyphs 5-8 of its letters), its four frames as pictures `side` CSS pixels
+   * square, white on nothing, for a box of the page's own (pageHooks.ts textBox): in the Standard look its symbols'
+   * smoothed shapes, as the screen fills them; else the 8-by-8 glyph, each pixel a block. None without a page.
+   */
+  cursorFrames(side: number): string[] {
+    if (typeof document === 'undefined') return [];
+    const px = Math.max(1, Math.round(side));
+    return [5, 6, 7, 8].map((code) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = px;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return '';
+      ctx.fillStyle = '#fff';
+      if (this.look === 'standard') {
+        ctx.scale(px / GLYPH_SIDE, px / GLYPH_SIDE);
+        ctx.fill(this.symbolPath(`0:${code}`));
+      } else {
+        const rows = this.fb.fonts[0].rows;
+        const dot = px / 8;
+        for (let r = 0; r < 8; r++)
+          for (let c = 0; c < 8; c++) if (rows[code * 8 + r] & (0x80 >> c)) ctx.fillRect(c * dot, r * dot, dot, dot);
+      }
+      return canvas.toDataURL();
+    });
+  }
+
   /** How a face sits in a cell `cell` pixels square. */
   private fit(face: Face, cell: number): Fit {
-    const m = this.metrics.get(face) ?? { advance: 0.6, cap: 0.7 };
-    const share = FACES[face].share;
+    const f = this.spec(face);
+    const m = this.metrics.get(f.family) ?? { advance: 0.6, cap: 0.7 };
+    const share = f.share;
     const size = Math.min((cell * share) / m.advance, (cell * share * 0.78) / m.cap);
     return { size, baseline: cell / 2 + (m.cap * size) / 2 };
   }
@@ -723,7 +829,7 @@ export class Screen implements Platform {
   private readonly masks = new Map<string, Uint8Array>();
 
   private letterMask(face: Face, text: string, side = GLYPH_SIDE): Uint8Array | null {
-    const key = `${face}:${text}:${side}`;
+    const key = `${this.spec(face).family}:${face}:${text}:${side}`;
     const kept = this.masks.get(key);
     if (kept) return kept;
     if (typeof OffscreenCanvas === 'undefined') return null;
@@ -785,8 +891,8 @@ export class Screen implements Platform {
       return;
     }
     const { size, baseline } = this.fit(face, cell);
-    const f = FACES[face];
-    ctx.font = `${size}px "${f.family}"`;
+    const f = this.spec(face);
+    ctx.font = this.faceFont(f, size);
     ctx.fillStyle = css;
     const width = ctx.measureText(text).width;
     // Two letters for one rune (TH, EE...) are drawn narrower, to stand in its one cell.
@@ -806,12 +912,13 @@ export class Screen implements Platform {
 
   /** The canvas the story's words are set on, and how wide a run of them is. */
   private get story(): { ctx: OffscreenCanvasRenderingContext2D; measure: Measure } | null {
-    if (this.look !== 'standard' || !this.storyFonts || typeof OffscreenCanvas === 'undefined') return null;
+    // The PC (1988) look sets its story pages as 1988 did, but in a font for reading where one is chosen.
+    if ((this.look !== 'standard' && !this.reading()) || !this.storyFonts || typeof OffscreenCanvas === 'undefined') return null;
     this.storyCanvas ??= new OffscreenCanvas(HI_WIDTH, HI_HEIGHT).getContext('2d');
     const ctx = this.storyCanvas;
     if (!ctx) return null;
     const measure: Measure = (text, size, face) => {
-      ctx.font = `${size}px "${runFamily(face)}"`;
+      ctx.font = this.runFont(size, face);
       return ctx.measureText(text).width;
     };
     return { ctx, measure };
@@ -876,9 +983,13 @@ export class Screen implements Platform {
         const shot = fb.snapshot(0);
         return () => fb.restorePage(0, shot);
       },
-      image: (res, i, x, y, flags = 0, style) => {
+      image: (res, i, x, y, flags = 0, style, name) => {
         const v = picture(res, i);
-        if (v) fb.image(v, x, y, flags, this.styled(res, i, v, style));
+        if (v) fb.image(v, x, y, flags, this.skinned(name, i) ?? this.styled(res, i, v, style));
+      },
+      viewInk: (on) => {
+        fb.lineInk = on && this.skin ? this.skin.ink : null;
+        return this.skin !== null;
       },
       viewSlide: (x1, y1, x2, y2, k) => {
         if (this.look === 'standard') fb.viewSlide(x1, y1, x2, y2, k);
@@ -886,6 +997,7 @@ export class Screen implements Platform {
       dungeonTint: (dungeon) => {
         this.tint = dungeon;
         fb.signInk = signInk(dungeon);
+        fb.signStyle = signStyleFor(this.tiles, this.skin);
       },
       bitImage: (res, i, x, y) => {
         const v = bitPicture(res, i);
@@ -908,15 +1020,16 @@ export class Screen implements Platform {
       proseMore: () => this.proseAt < this.proseSteps.length - 1,
       proseNext: () => this.proseStep(this.proseAt + 1) ?? '',
       proseBack: () => this.proseStep(this.proseAt - 1),
-      choice: (question, left, right, lit) => {
+      choice: (question, left, right, lit, layout) => {
         const story = this.story;
         if (!story) return false;
         const was = fb.page;
         fb.page = 0;
-        // The band under the bowls, as the picture leaves it: black.
-        fb.fill(0, 149, WIDTH - 1, HEIGHT - 1, 0);
+        // The band the game's layout clears (Ultima V's: under the bowls, as the picture leaves it): black.
+        const [x1, y1, x2, y2] = layout.clear;
+        fb.fill(x1, y1, Math.min(x2, WIDTH - 1), Math.min(y2, HEIGHT - 1), 0);
         fb.page = was;
-        this.drawRuns(story.measure, setChoice(question, left, right, lit, story.measure), 0);
+        this.drawRuns(story.measure, setChoice(question, left, right, lit, story.measure, layout), 0);
         return true;
       },
       stage: (scene) => {
@@ -943,6 +1056,7 @@ export class Screen implements Platform {
       },
       transfer: (from, to, x1, y1, x2, y2, dx = x1, dy = y1) => fb.transfer(from, to, x1, y1, x2, y2, dx, dy),
       readSign: (key, read) => fb.readSign(key, read),
+      signRunes: () => signRunes(this.tiles),
       readInk: (rgb) => {
         fb.readInk = rgb;
       },
@@ -1116,6 +1230,14 @@ export class Screen implements Platform {
         fb.drawScaled(square, [px, py, size, size], false, clip);
         fb.page = was;
       },
+      figureLarge: (tile, px, py, size, clip) => {
+        const figure = this.look === 'standard' ? this.standard?.figure(tile) : null;
+        if (!figure) return;
+        const was = fb.page;
+        fb.page = 0;
+        fb.drawScaled(figure, [px, py, size, size], false, clip);
+        fb.page = was;
+      },
       moongatePx: (rows, px, py) => fb.moongateRise(rows, 0x05, px, py),
       revealPx: (tile, px, py, step) => fb.revealStep(tile, px, py, step),
     };
@@ -1251,9 +1373,12 @@ export class Screen implements Platform {
     if (this.waiter) {
       const w = this.waiter;
       this.waiter = null;
-      w(k);
+      this.takenAt = performance.now();
+      w(this.inTwos?.take(k, held, this.takenAt) ?? k);
     } else if (this.keys.length < 16 && !(held && this.keys.length > 0)) {
-      this.keys.push(k);
+      const now = performance.now();
+      this.keys.push(this.inTwos?.take(k, held, now) ?? k);
+      this.keyTimes.push(now);
     }
   }
 
@@ -1321,13 +1446,16 @@ export class Screen implements Platform {
 
   /**
    * Which tile art the screen draws with: in the Modern look ('standard') set `tiles` (when loaded); in the PC (1988)
-   * look the EGA tiles, or with `tiles` Apple ][ that set's tiles, its lettering left out. The game redraws after. A
+   * look the EGA tiles, or with `tiles` PC CGA or another computer's set (Apple Color, Apple //e, Apple //c, Sharp X68k, C64)
+   * that set's tiles, its lettering left out. The game redraws after. A
    * set not made yet is made now, and taken up when it is ready (the EGA's or the last set's until then).
    */
   setTileArt(set: 'standard' | 'original', tiles: Tiles = this.tiles, outlines = this.outlines): void {
     this.tiles = tiles;
     this.outlines = outlines;
-    const ega = set === 'original' && tiles !== 'apple2';
+    this.chooseSkin(tiles);
+    // The PC (1988) look's own tiles: PC EGA, or Modern PC, which it has not (a debug page's).
+    const ega = set === 'original' && (tiles === 'pc-ega' || tiles === 'modern-pc');
     const made = this.sets.get(tiles);
     if (ega) {
       // The EGA tiles themselves: no set to take up.
@@ -1351,10 +1479,55 @@ export class Screen implements Platform {
         },
       );
     }
-    const apple = !ega && set === 'original' && this.standard && this.standard === this.sets.get('apple2') ? this.standard : null;
-    this.fb.art = set === 'standard' && this.standard ? this.standard : apple ? new TilesAlone(apple) : new EgaArt(this.fb.tiles);
+    const other = !ega && set === 'original' && this.standard && this.standard === this.sets.get(tiles) ? this.standard : null;
+    this.fb.art = set === 'standard' && this.standard ? this.standard : other ? new TilesAlone(other) : new EgaArt(this.fb.tiles);
     this.look = set;
     this.theme();
+  }
+
+  /**
+   * The machines' skins made so far (skins.ts), by the set they go with; how one is made the first time its set is
+   * chosen (null, or a skin of null, for a set with none: Modern PC, PC EGA); and the skin of the set chosen now.
+   */
+  private readonly skins = new Map<Tiles, Skin | null>();
+  private readonly skinMaking = new Set<Tiles>();
+  makeSkin: ((kind: Tiles) => Promise<Skin | null>) | null = null;
+  private skin: Skin | null = null;
+  private readonly skinOvers = new SkinOvers();
+
+  /** Set `kind`'s skin, made (a debug page's, all at once): kept, and taken up if it is the set chosen. */
+  addSkin(kind: Tiles, skin: Skin | null): void {
+    this.skins.set(kind, skin);
+    if (kind === this.tiles) {
+      this.skin = skin;
+      this.theme();
+    }
+  }
+
+  /** Set `tiles`'s skin taken up: at once if made, else made now and taken up (the view drawn again) when ready. */
+  private chooseSkin(tiles: Tiles): void {
+    this.skin = this.skins.get(tiles) ?? null;
+    if (this.skins.has(tiles) || !this.makeSkin || this.skinMaking.has(tiles)) return;
+    this.skinMaking.add(tiles);
+    void this.makeSkin(tiles).then(
+      (skin) => {
+        this.skins.set(tiles, skin);
+        if (this.tiles !== tiles) return;
+        this.skin = skin;
+        this.theme();
+        if (skin) this.onTilesReady?.();
+      },
+      (e: unknown) => {
+        console.warn(`The ${tiles} dungeon could not be made`, e);
+        this.skinMaking.delete(tiles);
+      },
+    );
+  }
+
+  /** A dungeon picture (file `name`, picture `i`) as the skin set draws it; none without a skin, or for no such piece. */
+  private skinned(name: string | undefined, i: number): ImageOver | undefined {
+    const file = name ? pieceFileOf(name) : null;
+    return file ? this.skinOvers.over(this.skin, file, i) : undefined;
   }
 
   private look: 'standard' | 'original' = 'original';
@@ -1372,7 +1545,7 @@ export class Screen implements Platform {
 
   /** The Standard tile art if that is the set in use, for what is drawn outside the screen (the land map). */
   get standardArt(): StandardArt | null {
-    return this.look === 'standard' && this.standard ? this.standard : null;
+    return mapArtFor(this.look, this.tiles, this.standard);
   }
   private inGame = false;
 
@@ -1394,22 +1567,31 @@ export class Screen implements Platform {
     return out;
   }
 
-  /** Pictures in the Standard look, made once each from the player's own. */
+  /** Pictures in the Standard look, made once each from the player's own; and scenes toned, by their file. */
   private readonly restyled = new WeakMap<Uint8Array, Map<number, Uint32Array>>();
+  private readonly scenes = new WeakMap<Uint8Array, Map<number, Uint32Array>>();
 
   /**
    * How a picture shows in the Standard look: the corridor's walls, things and wandering creature in the Standard
-   * palette at the colour page's size. The scenes - the title, the introduction, the gypsy's cards, the ending - are the game's own
-   * pixels in its own colours, each a square block: the art as it was drawn, the words beside it the port's.
+   * palette at the colour page's size; a scene, where a game asks for it ('scene'), its own pixels in Remastered's toned
+   * colours, each a square block. Other scenes - the title, the introduction, the gypsy's cards, the ending - are the
+   * game's own pixels in its own colours, each a square block: the art as it was drawn, the words beside it the port's.
    */
   private styled(res: Uint8Array, i: number, v: Picture, style?: PictureKind): ImageOver | undefined {
-    if (this.look !== 'standard' || !this.standard || style === undefined) return undefined;
+    if (!portDungeon(this.look, this.tiles) || !this.standard || style === undefined) return undefined;
+    if (style === 'scene') {
+      let s = this.scenes.get(res);
+      if (!s) this.scenes.set(res, (s = new Map<number, Uint32Array>()));
+      const px = s.get(i) ?? toned(v);
+      s.set(i, px);
+      return { kind: 'rgba', px, width: v.width, scale: 1 };
+    }
     let m = this.restyled.get(res);
     if (!m) this.restyled.set(res, (m = new Map<number, Uint32Array>()));
     // A wall is the colour of the dungeon it stands in, so what is kept is kept by both.
     const tint = style === 'dungeon' ? this.tint : 0;
     const at = i * 16 + tint;
-    const px = m.get(at) ?? twice(restyle(v, style, tint, style === 'dungeon' ? wallOf(res, i) : undefined), v.width * 2, v.height * 2);
+    const px = m.get(at) ?? doubled(restyle(v, style, tint, style === 'dungeon' ? wallOf(res, i) : undefined), v.width * 2, v.height * 2);
     m.set(at, px);
     return { kind: 'rgba', px, width: v.width * HI, scale: HI };
   }
@@ -1436,32 +1618,56 @@ export class Screen implements Platform {
 
   /** Standard's copper frame and soft flash, while the game's own screen is up. */
   private theme(): void {
-    // The lettering in its faces in the Standard look, once they have loaded; the EGA look draws the game's own. The
-    // letters set before are let go: the game draws the screen again after a change of look.
-    const faces = this.look === 'standard' && this.letterFonts;
+    // Once the faces have loaded: the letters and figures in the font chosen (Appearance > Font), in either look - but
+    // DOS, the game's own glyphs, drawn on the colour page; the Standard look's runes and symbols in theirs, the EGA
+    // look drawing the game's own. The letters set before are let go where none are set now: the game draws the
+    // screen again after a change of look or font.
+    const standard = this.look === 'standard' && this.letterFonts;
+    const lettered = this.letterFonts && this.font !== 'dos';
+    const faces = standard || lettered;
     this.fb.letterOf = faces
       ? (font, code) =>
           font === 0 && code >= 0x21 && code <= 0x7a
-            ? { face: 'mono', text: String.fromCharCode(code) }
+            ? lettered
+              ? { face: 'mono', text: String.fromCharCode(code) }
+              : null
             : font === 0 && code >= 0x18 && code <= 0x1b
-              ? { face: 'mono', text: ARROWS[code - 0x18] } // the lettering's own arrows
-              : font === 1 && code >= 0x41 && code <= 0x5f
-                ? { face: 'runes', text: RUNE_LETTER[code - 0x41] }
-                : // The game's symbols: IBM.CH's but the borders' caps (the copper's) and the frame's corners beyond
-                  // the letters; every one of RUNES.CH's that is not a rune letter and has ink.
-                  (font === 0 && code > 2 && code < 0x20) || (font === 1 && this.inked(1, code))
-                  ? { face: 'symbol', text: `${font}:${code}` }
-                  : null
+              ? lettered
+                ? { face: 'mono', text: ARROWS[code - 0x18] } // the lettering's own arrows
+                : null
+              : !standard
+                ? null
+                : font === 1 && code >= 0x41 && code <= 0x5f
+                  ? { face: 'runes', text: RUNE_LETTER[code - 0x41] }
+                  : // The game's symbols: IBM.CH's but the borders' caps (the copper's) and the frame's corners beyond
+                    // the letters; every one of RUNES.CH's that is not a rune letter and has ink.
+                    (font === 0 && code > 2 && code < 0x20) || (font === 1 && this.inked(1, code))
+                    ? { face: 'symbol', text: `${font}:${code}` }
+                    : null
       : undefined;
-    this.fb.letterMask = faces ? (face, text, side) => this.letterMask(face, text, side) : undefined;
+    this.fb.letterMask = standard ? (face, text, side) => this.letterMask(face, text, side) : undefined;
     if (!faces) for (const m of this.fb.letters) m.clear();
+    this.fb.dosLetters = this.font === 'dos';
     this.fb.chrome = this.look === 'standard' && this.inGame;
+    // A machine's frame (skins.ts), while the game's own screen is up.
+    this.fb.frameSkin = this.inGame ? frameFor(this.tiles, this.skin, this.look === 'standard') : null;
     this.fb.softFlash = this.look === 'standard';
     this.fb.dirty = true;
   }
 
   pollKey(): number {
-    return this.keys.shift() ?? 0;
+    return this.take() ?? 0;
+  }
+
+  /** The first key waiting, and when it was pushed noted (pressedAt). */
+  private take(): number | undefined {
+    const k = this.keys.shift();
+    if (k !== undefined) this.takenAt = this.keyTimes.shift() ?? performance.now();
+    return k;
+  }
+
+  pressedAt(): number {
+    return this.takenAt;
   }
 
   breakHolds(): void {
@@ -1470,6 +1676,7 @@ export class Screen implements Platform {
 
   flushKeys(): void {
     this.keys.length = 0;
+    this.keyTimes.length = 0;
   }
 
   /** When the last key or button came (push): the wait's idle rests a while after it (restAfter). */
@@ -1482,7 +1689,7 @@ export class Screen implements Platform {
   restAfter: () => number | null = () => null;
 
   async waitKey(idle: () => void | Promise<void>): Promise<number> {
-    const queued = this.keys.shift();
+    const queued = this.take();
     if (queued !== undefined) return queued;
     return new Promise((resolve) => {
       let timer: ReturnType<typeof setTimeout> | null = null;

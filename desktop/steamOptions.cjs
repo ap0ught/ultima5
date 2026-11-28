@@ -1,11 +1,26 @@
 // The Steam options (the Steam (beta) menu), kept per machine in steam-options.json in the app's data folder. Every
-// option is off until the player turns it on, and a missing, unreadable or mangled file reads as all off, so that
-// nothing touches Steam's folders on a guess. Cloud saves is per Steam account, as the saves are.
+// Play option is off until the player turns it on, and an unreadable or mangled file reads as all off, so that nothing
+// touches Steam's folders on a guess. Cloud saves is per Steam account, as the saves are: on, off (kept as false, once
+// turned off), or not yet chosen. On a machine set up since it became the default - no file yet, so cloudDefault - an
+// account not yet chosen for has it turned on at its first Steam launch (the page's cloudSwitch.ts cloudByDefault); a
+// file written by an earlier version has no cloudDefault, and its Cloud saves stay as they were. macOS Sync - whether
+// the app checks, and offers to fix, that Cloud saves made here reach a Mac - is on unless turned off: it only looks,
+// and changes nothing in Steam's folders until the player says to.
 const { mkdirSync, readFileSync, renameSync, writeFileSync } = require('node:fs');
 const { dirname } = require('node:path');
 const { OVERRIDE } = require('./steamSetup.cjs');
+const { name: GAME, edition } = require('./brand.cjs');
 
-const fresh = () => ({ playLine: false, compatTool: false, macPlay: false, cloud: {}, results: {}, lineOnAt: 0 });
+const fresh = () => ({
+  playLine: false,
+  compatTool: false,
+  macPlay: false,
+  macSync: true,
+  cloud: {},
+  results: {},
+  lineOnAt: 0,
+  cloudDefault: false,
+});
 
 const plain = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
 
@@ -15,12 +30,15 @@ function readOptions(file) {
   let got;
   try {
     got = JSON.parse(readFileSync(file, 'utf8'));
-  } catch {
+  } catch (e) {
+    // No file at all: a machine set up since Cloud saves became the default.
+    if (e?.code === 'ENOENT') o.cloudDefault = true;
     return o;
   }
   if (!plain(got)) return o;
-  for (const name of ['playLine', 'compatTool', 'macPlay']) o[name] = got[name] === true;
-  if (plain(got.cloud)) for (const [account, on] of Object.entries(got.cloud)) if (on === true) o.cloud[account] = true;
+  for (const name of ['playLine', 'compatTool', 'macPlay', 'cloudDefault']) o[name] = got[name] === true;
+  o.macSync = got.macSync !== false;
+  if (plain(got.cloud)) for (const [account, on] of Object.entries(got.cloud)) if (typeof on === 'boolean') o.cloud[account] = on;
   if (plain(got.results)) for (const [name, text] of Object.entries(got.results)) if (typeof text === 'string') o.results[name] = text;
   if (Number.isFinite(got.lineOnAt) && got.lineOnAt > 0) o.lineOnAt = got.lineOnAt;
   return o;
@@ -41,23 +59,46 @@ function writeOptions(file, o) {
 }
 
 const STEAM_STILL_RUNNING = "Steam didn't quit. Quit it yourself, then try again.";
-/** Which options each system has: a launch line where one is pasted, the tool on Linux, the cache edit on a Mac. */
-const HAS = { windows: ['playLine'], linux: ['playLine', 'compatTool'], mac: ['macPlay'] };
+/**
+ * Which options each system has: a launch line where one is pasted, the tool on Linux, the cache edit on a Mac, and
+ * macOS Sync where Steam's settings may need fixing for a Mac (a Mac's own Play from Steam fixes its own).
+ */
+const HAS = { windows: ['playLine', 'macSync'], linux: ['playLine', 'compatTool', 'macSync'], mac: ['macPlay'] };
 
 /** The launch line's way into Steam, and on Linux the Proton that makes Steam download a Windows game at all. */
 const pasteLine = (system) =>
-  'Copy the launch line, then in Steam: Ultima V > Properties > General > Launch Options, and paste it.' +
+  `Copy the launch line, then in Steam: ${GAME} > Properties > General > Launch Options, and paste it.` +
   (system === 'linux' ? ' Choose Proton under Compatibility too, so Steam downloads the game.' : '');
+
+/** What giving Linux's cloud rules MacOS came to (steamSetup.cjs linuxCloudSetup, main.cjs), said to the player. */
+const CLOUD_SAYS = {
+  done: "Nothing to do: Steam already sends this computer's Cloud saves to a Mac too.",
+  restarted: `Done, and Steam restarted. Steam sends this computer's Cloud saves to a Mac too, from when ${GAME} next closes in Steam.`,
+  'steam-running': "Steam didn't quit, so Cloud saves made here don't reach a Mac yet. Quit Steam, then open this app.",
+  'not-owned': `Steam doesn't list ${GAME} here.`,
+  fixed: `Done. Steam sends this computer's Cloud saves to a Mac too, from when ${GAME} next closes in Steam.`,
+  'not-here': 'Open this app outside Steam, from the desktop (on a Steam Deck, Desktop Mode), to do this.',
+  flatpak: 'Use the AppImage to fix this: the Flatpak cannot close Steam.',
+};
+
+/** What turning macOS Sync on or off means, said as it is switched. */
+const SYNC_SAYS = {
+  on: 'macOS Sync is on: each time you play, the app checks that Cloud saves made here reach a Mac, and offers to fix it if not.',
+  off: "macOS Sync is off: the app doesn't check whether Cloud saves made here reach a Mac.",
+};
+
+/** What to tell the player of giving Linux's cloud rules MacOS (CLOUD_SAYS). */
+const cloudRuleMessage = (result) => CLOUD_SAYS[result] ?? `That didn't work: ${result}`;
 
 /** What a Mac's setup or removal came to (steamSetup.cjs macSetup, macRestore), said to the player. */
 const MAC_SAYS = {
-  'on:done': 'Done. Open Steam: it downloads Ultima V if it has not yet, and Play starts this engine.',
+  'on:done': `Done. Open Steam: it downloads ${GAME} if it has not yet, and Play starts this engine.`,
   'on:steam-running': STEAM_STILL_RUNNING,
-  'on:not-owned': "Steam doesn't list Ultima V on this Mac. Check this Steam account has it, then try again.",
-  'on:app-not-in-place': 'Move Ultima V to Applications and open it from there, then turn this on again.',
-  'off:done': 'Removed. Ultima V in Steam is as Steam had it.',
+  'on:not-owned': `Steam doesn't list ${GAME} on this Mac. Check this Steam account has it, then try again.`,
+  'on:app-not-in-place': `Move ${GAME} to Applications and open it from there, then turn this on again.`,
+  'off:done': `Removed. ${GAME} in Steam is as Steam had it.`,
   'off:steam-running': STEAM_STILL_RUNNING,
-  'off:kept-unusable': "The copy of Steam's own settings for Ultima V kept at setup is damaged, so they were left as they are.",
+  'off:kept-unusable': `The copy of Steam's own settings for ${GAME} kept at setup is damaged, so they were left as they are.`,
 };
 
 /**
@@ -76,8 +117,8 @@ async function switchOption({ options, name, on, system, account, now, failed, e
     if (!account) return null;
     if (typeof failed === 'string') o.results.cloud = `${word}: failed: ${failed}`;
     else {
-      if (on) o.cloud[account] = true;
-      else delete o.cloud[account];
+      // Kept either way: turned off, it is not turned on again by default.
+      o.cloud[account] = on;
       o.results.cloud = `${word}: done`;
     }
     return { options: o, on: o.cloud[account] === true, message: '' };
@@ -90,10 +131,12 @@ async function switchOption({ options, name, on, system, account, now, failed, e
     return { options: o, on: value, message, ...more };
   };
   try {
+    // macOS Sync only checks: switching it changes nothing in Steam's folders.
+    if (name === 'macSync') return done(on, 'done', SYNC_SAYS[word]);
     if (name === 'playLine') {
       if (!on) {
         o.lineOnAt = 0;
-        return done(false, 'done', 'In Steam: Ultima V > Properties > General > Launch Options, and clear the line. Nothing else was changed.');
+        return done(false, 'done', `In Steam: ${GAME} > Properties > General > Launch Options, and clear the line. Nothing else was changed.`);
       }
       const line = effects.line();
       if (line === null) {
@@ -101,8 +144,8 @@ async function switchOption({ options, name, on, system, account, now, failed, e
           false,
           'no launch line',
           system === 'windows'
-            ? 'The portable Ultima V has no fixed place for Steam to start it from. Play from Steam with the installed Ultima V.'
-            : "Steam can't start this copy of Ultima V. Use the Flatpak or the AppImage.",
+            ? `The portable ${GAME} has no fixed place for Steam to start it from. Play from Steam with the installed ${GAME}.`
+            : `Steam can't start this copy of ${GAME}. Use the Flatpak or the AppImage.`,
         );
       }
       // From now until Steam writes its settings again, a line not there is one not seen yet (main.cjs steamLineState).
@@ -112,17 +155,26 @@ async function switchOption({ options, name, on, system, account, now, failed, e
     if (name === 'compatTool') {
       if (!on) {
         effects.removeTool();
-        return done(false, 'done', 'Removed. Restart Steam, and choose another compatibility tool for Ultima V, or none.');
+        return done(false, 'done', `Removed. Restart Steam, and choose another compatibility tool for ${GAME}, or none.`);
       }
       const written = effects.installTool();
-      if (written === null) return done(false, 'no launcher', "Steam can't start this copy of Ultima V. Use the Flatpak or the AppImage.");
+      if (written === null) return done(false, 'no launcher', `Steam can't start this copy of ${GAME}. Use the Flatpak or the AppImage.`);
       if (written.length === 0) return done(false, 'no Steam folder', "Steam isn't here. Install Steam and start it once, then try again.");
       const flathub = written.some((dir) => dir.includes('com.valvesoftware.Steam'));
+      // The game's cloud rules given MacOS too, with macOS Sync on, where Steam may be closed from here; the tool is on
+      // whatever comes of it.
+      let cloud = null;
+      try {
+        cloud = effects.linuxCloud && o.macSync ? await effects.linuxCloud() : null;
+      } catch (e) {
+        console.warn('steam cloud rules:', e?.message ?? e);
+      }
       return done(
         true,
         'done',
-        'Done. Restart Steam, then in Ultima V > Properties > Compatibility, choose Ultima V SP. Steam downloads the game, ' +
-          'and Play starts this engine.' +
+        (cloud === 'restarted' ? 'Done, and Steam restarted. In' : 'Done. Restart Steam, then in') +
+          ` ${GAME} > Properties > Compatibility, choose ${edition}. Steam downloads the game, and Play starts this engine.` +
+          (cloud === 'steam-running' ? ` ${CLOUD_SAYS['steam-running']}` : '') +
           (flathub ? ` Steam from Flathub needs this run once too: ${OVERRIDE}` : ''),
       );
     }
@@ -168,4 +220,4 @@ async function switchAndKeep(file, args) {
   };
 }
 
-module.exports = { readOptions, writeOptions, switchOption, switchAndKeep };
+module.exports = { cloudRuleMessage, readOptions, writeOptions, switchOption, switchAndKeep };

@@ -7,7 +7,9 @@
  * line of text (ULTIMA_3b1c) and a number (ULTIMA_3b9e).
  */
 
+import type { GameCore } from './gameCore.ts';
 import { treasureLies } from './actors.ts';
+import { fieldWon } from './turn.ts';
 import { autoTitle, clearBorderTitle, borderTitle, drawVitals, invertMember, markTurn, updateFrame } from './frame.ts';
 import { liftDungeonMap } from './dungeonMap.ts';
 import { Game } from './game.ts';
@@ -49,7 +51,7 @@ export function bumpInto(g: Game, command: number, dir: number): void {
  * ignored rather than doing something the player did not ask for. 0
  * means: wait for another key. [ and ] are the shoulders, LB and RB, with either input (a key no command has).
  */
-export function asPad(g: Game, k: number): number {
+export function asPad(g: GameCore, k: number): number {
   if (k === 0x5b) return Pad.LB;
   if (k === 0x5d) return Pad.RB;
   if (g.options.input !== 'controller' || k >= 0x100 || k < 0x20) return k;
@@ -92,7 +94,7 @@ export function asPad(g: Game, k: number): number {
  * backs out - and the letters, which are nobody's shortcuts in that mode,
  * do nothing.
  */
-export async function menuKey(g: Game, keep: number[] = [], idle?: () => void): Promise<number> {
+export async function menuKey(g: GameCore, keep: number[] = [], idle?: () => void): Promise<number> {
   if (g.beforeRead) await g.beforeRead();
   for (;;) {
     g.learnRead();
@@ -107,8 +109,8 @@ export async function menuKey(g: Game, keep: number[] = [], idle?: () => void): 
     noteBack(g, k);
     // Start or Select holds the game from any menu, as from the command prompt; the menu is drawn again after
     // (PAUSED). In the Pause menu, and what it opens, they back out of it, as ever.
-    if ((k === Pad.Start || k === Pad.Select) && g.inPlay && !g.paused) {
-      await pauseHere(g);
+    if ((k === Pad.Start || k === Pad.Select) && g.inPlay && !g.paused && g.play.pause) {
+      await g.play.pause();
       return PAUSED;
     }
     if (k !== 0) return k;
@@ -123,7 +125,7 @@ export const PAUSED = 0x1ff;
  * greyed there - a command part done is no game to keep (a potion taken before it is given to anyone) - and the
  * prompt left as it was.
  */
-async function pauseHere(g: Game): Promise<void> {
+export async function pauseHere(g: Game): Promise<void> {
   const { pauseMenu } = await import('./menu.ts');
   await pauseMenu(g, !g.commandPrompt);
 }
@@ -233,7 +235,7 @@ export function neediest(g: Game, need: Need = 'hurt'): number | undefined {
 }
 
 /** A B backing out, away from the command prompt: when, by the page's clock (Game.backAt). */
-function noteBack(g: Game, k: number): void {
+function noteBack(g: GameCore, k: number): void {
   if (k === Pad.B) g.backAt = g.p.now?.() ?? -Infinity;
 }
 
@@ -418,7 +420,7 @@ export async function getCommandKey(g: Game, where: Game['commandPrompt'], idle?
   const menu = await import('./menu.ts');
   const { musicForMap } = await import('./music.ts');
   noteScene(g);
-  g.commandPrompt = where;
+  g.commandPrompt = g.lastCommandPrompt = where;
   // Out of the dungeon's view, the log is all the log again (the Standard look's small map lay over it).
   if (where !== 'dungeon') liftDungeonMap(g);
   g.autoAim = false;
@@ -450,15 +452,14 @@ export async function getCommandKey(g: Game, where: Game['commandPrompt'], idle?
       let key = k;
       // Enter is A too, but for Classic input in a dungeon, where it turns the party about as in 1988.
       const turns = where === 'dungeon' && g.options.input !== 'controller';
-      if (k === Pad.A || k === K.Tab || (k === K.Enter && !turns)) key = await menu.commandMenu(g);
+      if (k === Pad.A || k === K.Tab || (k === K.Enter && !turns)) key = await (await import('./offers.ts')).commandMenu(g);
       // B passes; on a won field it leaves, as Escape does, there being nothing to pass for - unless treasure lies
       // there still, which B must not walk away from by accident (Leave combat, at the head of the menu, does it on
       // purpose), or the field is one that cannot be left (Doom's last room), where B is the only pass there is.
       // (A B on the heels of one that backed out of a menu or a page is that press again, a hand's bounce or a
       // double tap: ignored, not a turn passed - the port's.)
       else if (k === Pad.B && (g.p.now?.() ?? -Infinity) - g.backAt < BACK_TWICE) continue;
-      else if (k === Pad.B)
-        key = where === 'combat' && g.s.battleWon !== 0 && !(g.s.combatFlags & 0x80) && !treasureLies(g) ? K.Escape : K.Space;
+      else if (k === Pad.B) key = where === 'combat' && fieldWon(g) && !(g.s.combatFlags & 0x80) && !treasureLies(g) ? K.Escape : K.Space;
       // X: attack, wherever the party is - Fire, aboard a ship or beside a cannon, as the guns are the attack there.
       else if (k === Pad.X) {
         key = where !== 'combat' && firesHere(g) ? 0x46 : 0x41;
@@ -513,24 +514,25 @@ function firesHere(g: Game): boolean {
 
 /**
  * Auto combat plays a turn (autocombat.ts). A key that holds the game - Start, Select, Escape, the window losing focus -
- * opens the Pause menu in the midst of it, where Auto combat can be turned off or changed, in either mode; with All any
- * other key hands the party back.
+ * opens the Pause menu in the midst of it, where Auto combat can be turned off or changed, in either mode; B twice in
+ * quick succession turns it off; any other key is let go.
  */
 async function autoCombatKey(g: Game): Promise<number> {
   const key = g.options.autoCombat === 'off' || g.s.mapId !== 0xff ? 0 : await autoTurnKey(g);
-  // The turn the player's, or the fight over: "Auto" taken down from the map's top border, the sky back there. Not in a
-  // dungeon, whose view (its level on the border) is drawn again as the party comes back to it.
+  // The turn the player's, or the fight over: "Auto" taken down from the map's top border, the sky back there - or, in
+  // a dungeon, its level: the dungeon writes only the level's digit as the party walks, which over "Auto" read "Au5o"
+  // (issue #44).
   if (key === 0 && g.autoShown) {
     g.autoShown = false;
-    if (g.s.mapId === 0xff || g.s.mapId < 0x21) autoTitle(g, false);
+    if (g.s.mapId === 0xff || g.s.mapId < 0x29) autoTitle(g, false);
   }
   return key;
 }
 
-/** autoKey, the player's keys told apart for it: one that holds the game (its Pause menu opened here), B, and the rest. */
-async function autoTurnKey(g: Game): Promise<number> {
-  const { autoKey } = await import('./autocombat.ts');
-  return autoKey(g, async (raw) => {
+/** The player's keys told apart for auto combat: one that holds the game (its Pause menu opened here), B, and the rest. */
+const autoInterrupt =
+  (g: Game) =>
+  async (raw: number): Promise<'pause' | 'back' | 'other'> => {
     const k = asPad(g, raw);
     if (k === Pad.Start || k === Pad.Select || raw === K.Escape || raw === LOST_FOCUS) {
       if (!g.inPlay || g.paused) return 'other';
@@ -539,7 +541,19 @@ async function autoTurnKey(g: Game): Promise<number> {
     }
     // B as a controller gives it, or as the keyboard read as one does (Space, X, B); with Classic input, Space.
     return k === Pad.B || (g.options.input !== 'controller' && raw === 0x20) ? 'back' : 'other';
-  });
+  };
+
+/** autoKey, the player's keys told apart for it (autoInterrupt). */
+async function autoTurnKey(g: Game): Promise<number> {
+  const { autoKey } = await import('./autocombat.ts');
+  return autoKey(g, autoInterrupt(g));
+}
+
+/** Between a fight's turns, the player's keys heeded where auto combat plays every turn on the party's side (autocombat.ts heedKeys). */
+export async function heedAutoKeys(g: Game): Promise<void> {
+  if (g.options.autoCombat === 'off' || g.s.mapId !== 0xff) return;
+  const { heedKeys } = await import('./autocombat.ts');
+  await heedKeys(g, autoInterrupt(g));
 }
 
 /**

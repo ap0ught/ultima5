@@ -6,9 +6,10 @@
  * app's one bridge (desktop/scan.cjs); on Android, a folder the player picks (the app's GameFolder plugin).
  */
 
-import { REQUIRED } from './gameFiles.ts';
+import { storageKey } from '../brand.ts';
+import { gameSpec } from './gameFiles.ts';
 import type { FoundCopy } from './scan.ts';
-import type { LineCheck, SteamStatus, SteamSwitched } from '../game/game.ts';
+import type { LineCheck, SteamStatus, SteamSwitched } from '../game/gameCore.ts';
 
 /** The site's gamedata/: its index.json, then each file named in it. None where there is no index (or its page). */
 export async function webCopy(fetcher: typeof fetch, base: string): Promise<FoundCopy[]> {
@@ -37,18 +38,18 @@ export function autoscanAsked(search: string): boolean {
 
 /** The desktop app's bridge (desktop/preload.cjs), where the page has one. */
 interface Native {
-  scanForGameFiles(names: string[]): Promise<FoundCopy[]>;
+  scanForGameFiles(names: string[], extra?: string): Promise<FoundCopy[]>;
 }
 
 /** The desktop app's scan of the disk (desktop/scan.cjs), asked for the game's files; null outside the app. */
 export function desktopScan(): (() => Promise<FoundCopy[]>) | null {
   const native = (globalThis as { u5native?: Native }).u5native;
-  return native ? () => native.scanForGameFiles([...REQUIRED]) : null;
+  return native ? () => native.scanForGameFiles([...gameSpec().required], gameSpec().extra) : null;
 }
 
 /** The Android app's GameFolder plugin (mobile/.../GameFolderPlugin.java), where the page has it. */
 interface GameFolder {
-  pick(o: { names: string[] }): Promise<{ where: string; files: { path: string; data: string }[] } | { cancelled: true }>;
+  pick(o: { names: string[]; extra?: string }): Promise<{ where: string; files: { path: string; data: string }[] } | { cancelled: true }>;
 }
 
 /** A folder the player picks with Android's own picker, its game files read; null outside the Android app. */
@@ -57,7 +58,8 @@ export function androidFolder(): (() => Promise<FoundCopy | null>) | null {
   const plugin = cap?.getPlatform?.() === 'android' ? cap.Plugins?.GameFolder : undefined;
   if (!plugin) return null;
   return async () => {
-    const got = await plugin.pick({ names: [...REQUIRED] });
+    const { required, extra } = gameSpec();
+    const got = await plugin.pick(extra === undefined ? { names: [...required] } : { names: [...required], extra });
     if ('cancelled' in got) return null;
     const bytes = (b64: string): Uint8Array => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
     return { where: got.where, files: got.files.map((f) => ({ path: f.path, data: bytes(f.data) })) };
@@ -65,7 +67,38 @@ export function androidFolder(): (() => Promise<FoundCopy | null>) | null {
 }
 
 /** What the desktop app found when Steam launched the game (desktop/main.cjs steamLaunch). */
-export type SteamLaunch = { steam: false } | { steam: true; game: 'ok' | 'missing' | 'none'; where: string; account: boolean };
+export type SteamLaunch =
+  | { steam: false }
+  | {
+      steam: true;
+      game: 'ok' | 'missing' | 'none';
+      where: string;
+      account: boolean;
+      /** On a Steam Deck (SteamDeck=1). */
+      deck?: boolean;
+    };
+
+/**
+ * macOS Sync (desktop/main.cjs syncState): whether Cloud saves made here reach a Mac. `on`: the option, with Play from
+ * Steam on (a Mac: Play from Steam). `rules`: Steam's cloud rules for the game here - lacking MacOS, having it, not
+ * readable (`why`), or the game not cached. `stuck`: the account's Cloud saves Steam sent to Windows alone (on a Mac,
+ * those it can't get), null where unknown. `canFix`: whether the rules may be fixed from here, which closes Steam.
+ */
+export interface SyncState {
+  system: 'linux' | 'windows' | 'mac';
+  flatpak: boolean;
+  /** On a Steam Deck, or in its Game Mode. */
+  deck: boolean;
+  /** Whether Steam started this run. */
+  launch: boolean;
+  on: boolean;
+  rules: 'needed' | 'ready' | 'unreadable' | 'not-owned';
+  why: string | null;
+  ruleList: string[];
+  stuck: number | null;
+  canFix: boolean;
+  steamRunning: boolean;
+}
 
 /** What the desktop app found of Steam and Ultima V in it, launched by Steam or not (desktop/main.cjs steamFind). */
 export interface SteamFind {
@@ -79,9 +112,14 @@ export interface SteamOptions {
   playLine: boolean;
   compatTool: boolean;
   macPlay: boolean;
+  /** macOS Sync: whether the app checks, and offers to fix, that Cloud saves made here reach a Mac (on unless turned off). */
+  macSync: boolean;
+  /** Per Steam account: on, off (turned off), or missing (not yet chosen). */
   cloud: Record<string, boolean>;
   results: Record<string, string>;
   lineOnAt: number;
+  /** Cloud saves comes on by itself for an account not yet chosen for (a machine set up since it became the default). */
+  cloudDefault: boolean;
 }
 
 /** The options, with this launch's Steam account, if one is known. */
@@ -91,7 +129,7 @@ export type SteamOptionsHere = SteamOptions & { account: string | null };
 export interface SteamNative {
   launch(): SteamLaunch;
   find(): SteamFind;
-  gameFiles(names: string[]): Promise<FoundCopy | null>;
+  gameFiles(names: string[], extra?: string): Promise<FoundCopy | null>;
   saves: { all(): Record<string, string> | null; set(key: string, value: string): true | string | false; remove(key: string): boolean };
   /** The Steam (beta) menu's (game.ts SteamHook): what was found, and the launch line, null where this copy has none. */
   status(): Promise<SteamStatus>;
@@ -102,9 +140,13 @@ export interface SteamNative {
    * Turns an option on or off with what it does here, and keeps how it went; null where refused. Cloud saves (for
    * this launch's account only) is only recorded, its copy being the page's: `failed` says why it failed.
    */
-  setOption(name: 'playLine' | 'compatTool' | 'macPlay' | 'cloud', on: boolean, failed?: string): Promise<SteamSwitched | null>;
+  setOption(name: 'playLine' | 'compatTool' | 'macPlay' | 'macSync' | 'cloud', on: boolean, failed?: string): Promise<SteamSwitched | null>;
   /** The tester report (desktop/steamReport.cjs), given what only the page knows; null where refused. */
   report(page: ReportArgs): Promise<string | null>;
+  /** macOS Sync's fix (desktop/main.cjs fixSync): the rules given MacOS, the saves re-marked; what to say, null where refused. */
+  fixCloud(): Promise<string | null>;
+  /** macOS Sync's state, read once a launch (again after a fix); null where refused. Missing from an older app. */
+  sync?(): SyncState | null;
 }
 
 /** Where the kept game files came from: recorded when they are kept, 'unknown' for a copy kept before it was. */
@@ -115,7 +157,7 @@ export interface ReportArgs {
   required: string[];
 }
 
-export const FILES_FROM_KEY = 'ultima5.filesFrom';
+export const FILES_FROM_KEY = storageKey('filesFrom');
 
 /** Records where the files just kept came from. Storage that will not take it leaves the copy 'unknown'. */
 export function noteFilesFrom(from: 'steam' | 'installer'): void {
@@ -135,7 +177,7 @@ export function reportArgs(): ReportArgs {
   } catch {
     // Unreadable: unknown.
   }
-  return { filesFrom, required: [...REQUIRED] };
+  return { filesFrom, required: [...gameSpec().required] };
 }
 
 /** The desktop app's Steam bridge; null outside the app, and in an app of before it. */
@@ -165,5 +207,5 @@ export function steamFind(): SteamFind {
 /** The game's files from Steam's folder, where Steam has the game; else null (always null outside the desktop app). */
 export function steamFound(): (() => Promise<FoundCopy | null>) | null {
   const steam = steamNative();
-  return steam && steamFind().game === 'ok' ? () => steam.gameFiles([...REQUIRED]) : null;
+  return steam && steamFind().game === 'ok' ? () => steam.gameFiles([...gameSpec().required], gameSpec().extra) : null;
 }

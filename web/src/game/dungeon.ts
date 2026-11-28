@@ -22,7 +22,8 @@ import { loadResource } from '../data/images.ts';
 import { combatLoop, newSpawns, placeCombatant, placeParty, specialMap } from './combat.ts';
 import { sleepTicks, TICK_MS } from './effects.ts';
 import { borderTitle, clearBorderTitle, commandPrompt, drawBottomLine, drawVitals, invertMember, leftArrow, rightArrow } from './frame.ts';
-import { byCompass, drawDungeonMap, kindOf, smallView } from './dungeonMap.ts';
+import { byCompass, drawDungeonMap, smallView } from './dungeonMap.ts';
+import { kindOf } from './ultima5DungeonMap.ts';
 import { signAhead, signIndex } from './targets.ts';
 import { inTheDark, revealCells } from './fog.ts';
 import { Game } from './game.ts';
@@ -34,6 +35,7 @@ import { damageMember, damageParty, endTurn, firstActive, passTime } from './tim
 import { Colour } from '../ui/colours.ts';
 import { cue } from './cues.ts';
 import { animateParty } from './world.ts';
+import { actor } from './actors.ts';
 
 /** GetDungeonMap: a cell's index in the save's dungeon block. */
 const cellIndex = (x: number, y: number, level: number): number => level * 0x40 + (y & 7) * 8 + (x & 7);
@@ -68,9 +70,12 @@ function resource(g: Game, name: string): Uint8Array {
 
 /** D_25ea: the resource names: ITEMS.16 at 4, DNG1-3.16 at 5-7, MON0-7.16 at 8-15. */
 const resourceName = (g: Game, i: number): string => g.data.ovl.strings(0x25ea, 30)[i];
-const wallsRes = (g: Game): Uint8Array => resource(g, resourceName(g, 4 + g.s.dungeonLook));
-const itemsRes = (g: Game): Uint8Array => resource(g, resourceName(g, 4));
-const monsterRes = (g: Game): Uint8Array => resource(g, resourceName(g, g.s.actors[1].tile + 8));
+const wallsName = (g: Game): string => resourceName(g, 4 + g.s.dungeonLook);
+const itemsName = (g: Game): string => resourceName(g, 4);
+const monsterName = (g: Game): string => resourceName(g, actor(g, 1).tile + 8);
+const wallsRes = (g: Game): Uint8Array => resource(g, wallsName(g));
+const itemsRes = (g: Game): Uint8Array => resource(g, itemsName(g));
+const monsterRes = (g: Game): Uint8Array => resource(g, monsterName(g));
 
 // --- Clipped drawing (ULTIMA_0c64, 0c9c, 0cf2) --------------------------------------------------------
 
@@ -112,21 +117,21 @@ function piece(g: Game, n: number, ceiling: number, mirror: number): void {
     const xs = g.data.swords(0x2e62, 8);
     let x = xs[mirror * 4 + (n & 3)];
     if (mirror !== 0 && ((n & 0xf8) === 8 || (n & 0xfc) === 0x18)) x = 0x60;
-    fx.image(wallsRes(g), n, x, 0xe, mirror ? 2 : 0, 'dungeon');
+    fx.image(wallsRes(g), n, x, 0xe, mirror ? 2 : 0, 'dungeon', wallsName(g));
   } else {
     const i = ((n + 1) >> 1) - 0x10;
     const depth = ((n + 1) & 6) >> 1;
     const x = mirror !== 0 ? 0x60 : g.data.swords(0x2e72, 4)[depth];
     const ys = g.data.swords(0x2e7a, 8);
     const y = i < 8 ? (ceiling ? ys[4 + depth] : 0x60) : ys[ceiling * 4 + depth];
-    fx.image(itemsRes(g), i, x, y, ceiling | (mirror ? 2 : 0), 'thing');
+    fx.image(itemsRes(g), i, x, y, ceiling | (mirror ? 2 : 0), 'thing', itemsName(g));
   }
 }
 
 /** DUNGEON_111e: the creature at `depth`, its halves by its animation (D_1744 bits). */
 function drawMonster(g: Game, depth: number): void {
   const s = g.s;
-  const a = s.actors[1];
+  const a = actor(g, 1);
   if (s.icon === 0x54) a.b6 = g.data.bytes(0x1744, 8)[a.tile];
   const ceiling = a.b7 === 0xff ? 1 : 0;
   const mirrorMode = a.b6 & 0x90;
@@ -154,8 +159,9 @@ function drawMonster(g: Game, depth: number): void {
   const res = monsterRes(g);
   // 1988's own picture in both looks: the Standard look restyles it as it does the corridor (standardPictures.ts), the
   // maps drawing the creature's figure instead (dungeonMap.ts).
-  g.p.fx.image(res, left * 3 + depth - 1, g.data.swords(0x2e2a, 4)[depth], ys[ceiling * 4 + depth], ceiling, 'creature');
-  g.p.fx.image(res, right * 3 + depth - 1, 0x60, ys[ceiling * 4 + depth], ceiling | 2, 'creature');
+  const name = monsterName(g);
+  g.p.fx.image(res, left * 3 + depth - 1, g.data.swords(0x2e2a, 4)[depth], ys[ceiling * 4 + depth], ceiling, 'creature', name);
+  g.p.fx.image(res, right * 3 + depth - 1, 0x60, ys[ceiling * 4 + depth], ceiling | 2, 'creature', name);
   a.b6 = kind + mirrorMode + frame;
 }
 
@@ -218,6 +224,9 @@ export function readSignAhead(g: Game): void {
   t.font = 0;
 }
 
+/** How many pixels the Retro sign's black box stands out from its letters, all round. */
+const SIGN_PAD = 3;
+
 /** DUNGEON_104c: a sign's runes, shown over the wall ahead. */
 function sign(g: Game, n: number): void {
   const i = signIndex(g, n);
@@ -235,12 +244,20 @@ function sign(g: Game, n: number): void {
   t.font = 1;
   t.moveTo(0, 0);
   g.p.fx.readSign?.(key, read);
-  // 1988's sign is its runes in inverse, dark on a white plate; the Standard look paints them on the wall itself, in
-  // the plate's white (framebuffer.ts glyph).
+  // The Retro interface's sign: its runes light on black (white, or the set's own: the //e's green), in a black box a
+  // few pixels larger than its letters all round, so they do not touch its edge (1988's were dark on a white plate,
+  // edge to edge); the Enhanced interface paints them on the wall itself (framebuffer.ts glyph).
   const plate = g.options.tileSet !== 'standard';
-  if (plate) g.printChar(0xfd); // inverse
+  const fg = t.win.fg;
+  if (plate) {
+    const lines = text.split('\n');
+    const columns = Math.max(...lines.map((l) => Math.max(...l.split('\r').map((s) => s.length))));
+    g.draw.pen = Colour.black;
+    g.draw.fill(left * 8 - SIGN_PAD, top * 8 - SIGN_PAD, (left + columns) * 8 - 1 + SIGN_PAD, (top + lines.length) * 8 - 1 + SIGN_PAD);
+    t.win.fg = g.p.fx.signRunes?.() ?? Colour.brightWhite;
+  }
   g.print(text);
-  if (plate) g.printChar(0xfd);
+  t.win.fg = fg;
   g.p.fx.readSign?.(null);
   t.font = 0;
   t.select(2);
@@ -391,7 +408,7 @@ function contents(g: Game, x: number, y: number, depth: number): void {
     piece(g, hole + depth * 2, 1, 0);
     piece(g, hole + depth * 2, 1, 1);
   }
-  const a = s.actors[1];
+  const a = actor(g, 1);
   if (depth !== 0 && (x & 7) === a.x && (y & 7) === a.y) drawMonster(g, depth);
   if (depth === 0 && ++state.sparkle > 2) state.sparkle = 0;
 }
@@ -403,11 +420,16 @@ function drawDungeon(g: Game, sides: boolean): void {
   if (state.sparkle < 0) state.sparkle = g.data.bytes(0x2f26, 1)[0];
   g.d545e = 0xff;
   g.p.fx.page(1);
+  // A machine's skin draws the view's lines in its own ink (skins.ts).
+  const skinned = g.p.fx.viewInk?.(true) ?? false;
   d.pen = 0;
   // 1988 clears the view's right half alone, its left always drawn over whole. The Standard look's walls, drawn at
   // twice the grain, leave a pixel or two of the page's edge rows as they were - what else page 1 last held, white
-  // dots along the top and bottom of the view - so it clears the whole of it.
-  d.fill(g.options.tileSet === 'standard' ? 0x10 : 0x60, 0xe, 0xaf, 0xb2);
+  // dots along the top and bottom of the view - so it clears the whole of it; and so does a machine's skin, whose
+  // pieces are clear where 1988's are not. The Enhanced interface clears the whole of the map's square round it, the
+  // view shown in it as it is drawn, a black border round it (showView).
+  if (g.options.tileSet === 'standard') d.fill(8, 8, 0xb7, 0xb7);
+  else d.fill(skinned ? 0x10 : 0x60, 0xe, 0xaf, 0xb2);
   state.clip = false;
   // The Standard look's dark: what gives a light of its own - a skeleton's eyes, a field - is seen without
   // the party's; the view drawn as if lit, and all but that put out (framebuffer.ts darkenUnlit).
@@ -438,6 +460,7 @@ function drawDungeon(g: Game, sides: boolean): void {
   } else {
     d.fill(8, 8, 0xb7, 0xb7);
   }
+  g.p.fx.viewInk?.(false);
   g.p.fx.page(0);
   state.clip = false;
 }
@@ -478,15 +501,11 @@ function showView(g: Game, whole: boolean): void {
   // once by drawDungeonMap, which always follows.
   if (g.options.tileSet === 'standard' && g.options.dungeonView === 'full') g.draw.viewBegin?.();
   const [from, to] = whole ? [0x10, 0xaf] : [0x28, 0x96];
-  if (g.options.tileSet === 'standard' && fx.transferScaled) {
-    // The square's columns that come from the middle alone: those whose every pixel is drawn from it.
-    const k = SQUARE / (0xaf - 0x10 + 1);
-    const [c1, c2] = whole ? [8, 8 + SQUARE - 1] : [Math.ceil(8 + (from - 0x10) * k), Math.floor(8 + (to + 1 - 0x10) * k) - 1];
-    fx.transferScaled(1, 0, 0x10, 0xe, 0xaf, 0xb2, 8, 8, SQUARE, SQUARE, c1, c2);
-    fx.page(0);
-    return;
-  }
-  fx.transfer(1, 0, from, 0xe, to, 0xb2);
+  // The Enhanced interface shows the view in the map's square as it is drawn, at the colour page's own four times, in
+  // a black border (8 pixels at either side, 6 above and 5 below): grown to fill it, each pixel four or five, a
+  // dither's dots beat in bands (November 2026, the player's choice).
+  if (g.options.tileSet === 'standard' && whole) fx.transfer(1, 0, 8, 8, 0xb7, 0xb7);
+  else fx.transfer(1, 0, from, 0xe, to, 0xb2);
   fx.page(0);
 }
 
@@ -535,8 +554,8 @@ function borders(g: Game): void {
 /** DUNGEON_0252: the creature to a random open cell off the party's row and column; false if none found. */
 function placeMonster(g: Game): boolean {
   const s = g.s;
-  const a = s.actors[1];
-  const b = s.actors[2];
+  const a = actor(g, 1);
+  const b = actor(g, 2);
   for (let n = 0; n < 8; n++) {
     const i = g.random(0, 0x3f);
     const c = s.dungeon[s.level * 0x40 + i] & 0xf0;
@@ -558,7 +577,7 @@ function placeMonster(g: Game): boolean {
 /** DUNGEON_0134: a new creature on the level (its picture, kind and ways by D_1744/D_173c), or none. */
 function newMonster(g: Game, fresh: boolean): void {
   const s = g.s;
-  const a = s.actors[1];
+  const a = actor(g, 1);
   if (!fresh) return;
   const t = g.random(0, 7);
   a.tile = a.anim = t;
@@ -575,8 +594,8 @@ function newMonster(g: Game, fresh: boolean): void {
 /** DUNGEON_07e2: the creature wanders a step (not into pits, fields or walls, seldom back); true if it reached the party. */
 function monsterStep(g: Game): boolean {
   const s = g.s;
-  const a = s.actors[1];
-  const b = s.actors[2];
+  const a = actor(g, 1);
+  const b = actor(g, 2);
   if (a.b5 === 0xff) return false;
   if (a.b5 !== 0x1b) {
     let moved = false;
@@ -758,7 +777,7 @@ function corridorMap(g: Game): void {
     [order[i], order[j]] = [order[j], order[i]];
     m[5 * 32 + 11 + i] = 0;
   }
-  const kind = camp ? t(0x173c, 8)[g.random(0, 7)] : s.actors[1].b5;
+  const kind = camp ? t(0x173c, 8)[g.random(0, 7)] : actor(g, 1).b5;
   const most = g.data.bytes(0x13bc + kind * 8 + 6, 1)[0];
   let n = g.random(1, most);
   if (most === 8 || most === 0x10) n = most;
@@ -784,8 +803,8 @@ async function placeRoom(g: Game, cell: number, how: number): Promise<void> {
       // for the whole fight (COMBAT_0000: a record whose actor is elsewhere, flags 0) - a phantom on a ladder,
       // in Doom. An empty record is left where placeParty cleared it.
       if (g.combat[i].flags === 0) continue;
-      g.combat[i].x = s.actors[i].x = m[row * 32 + 11 + i];
-      g.combat[i].y = s.actors[i].y = m[row * 32 + 17 + i];
+      g.combat[i].x = actor(g, i).x = m[row * 32 + 11 + i];
+      g.combat[i].y = actor(g, i).y = m[row * 32 + 17 + i];
     }
   }
   if (how > 0 && ((cell > 0xef && how === 3) || how < 3)) {
@@ -804,10 +823,10 @@ async function placeRoom(g: Game, cell: number, how: number): Promise<void> {
       if ((t & 0xfc) === 0xec) what = kinds[t & 3];
       const a = placeCombatant(g, what, plain, m[6 * 32 + 11 + i], m[7 * 32 + 11 + i], s.level);
       if (plain === 2 && a >= 0) {
-        if (what === 1) s.actors[a].b5 = s.level * 3 + 7;
-        else if (what === 2) s.actors[a].b5 = g.random(1, s.level * 10 + 10);
+        if (what === 1) actor(g, a).b5 = s.level * 3 + 7;
+        else if (what === 2) actor(g, a).b5 = g.random(1, s.level * 10 + 10);
         else if (what < 0x10 && what >= 3) {
-          s.actors[a].b5 = g.data.bytes(0x3850, 0xd)[what - 3] + g.random(0, g.data.bytes(0x3842, 0xd)[what - 3] - 1);
+          actor(g, a).b5 = g.data.bytes(0x3850, 0xd)[what - 3] + g.random(0, g.data.bytes(0x3842, 0xd)[what - 3] - 1);
         }
       }
     }
@@ -884,7 +903,7 @@ function resetView(g: Game, fresh: boolean): void {
   const s = g.s;
   if (s.mapId === 0) return;
   if (fresh) {
-    const a = s.actors[1];
+    const a = actor(g, 1);
     a.tile = a.anim = 0;
     a.b5 = a.x = a.y = 0xff;
   }
@@ -911,8 +930,8 @@ async function enterRoom(g: Game, cell: number): Promise<void> {
   g.combatMap.set(g.data.files.get('DUNGEON.CBT').subarray(at, at + 0x160));
   s.savedMapId = s.mapId;
   const [x, y] = [s.x, s.y];
-  const a1 = s.actors[1].b.slice();
-  const a2 = s.actors[2].b.slice();
+  const a1 = actor(g, 1).b.slice();
+  const a2 = actor(g, 2).b.slice();
   s.mapId = 0xff;
   s.exitDir = 0;
   await placeRoom(g, cell, 3);
@@ -933,15 +952,15 @@ async function enterRoom(g: Game, cell: number): Promise<void> {
   s.x = x;
   s.mapId = s.savedMapId;
   leaveFight(g);
-  s.actors[1].b.set(a1);
-  s.actors[2].b.set(a2);
+  actor(g, 1).b.set(a1);
+  actor(g, 2).b.set(a2);
   s.activeMember = active;
 }
 
 /** DUNGEON_0b7e: the creature attacks from where it came; a fight in the corridor. */
 async function attacked(g: Game): Promise<void> {
   const s = g.s;
-  const b = s.actors[2];
+  const b = actor(g, 2);
   g.say(0x2d92); // "Attacked"
   if (((b.x - 1) & 7) === s.x) s.d6602 = 1;
   else if (((b.x + 1) & 7) === s.x) s.d6602 = 3;
@@ -959,7 +978,7 @@ async function attacked(g: Game): Promise<void> {
   s.exitDir = 0;
   s.combatFlags = 2;
   corridorMap(g);
-  await specialMap(g, 2, s.actors[1].b5, 0);
+  await specialMap(g, 2, actor(g, 1).b5, 0);
   leaveFight(g);
   resetView(g, true);
   newMonster(g, true);
@@ -982,10 +1001,10 @@ export async function campInDungeon(g: Game, guard: number, hours: number): Prom
   const s = g.s;
   s.combatFlags = 6;
   corridorMap(g);
-  const a1 = s.actors[1].b.slice();
+  const a1 = actor(g, 1).b.slice();
   await specialMap(g, 6, guard, hours);
   resetView(g, false);
-  s.actors[1].b.set(a1);
+  actor(g, 1).b.set(a1);
   newMonster(g, false);
 }
 
@@ -1084,11 +1103,11 @@ async function move(g: Game, key: number, here: number): Promise<number> {
       took = 0;
     } else if ((c > 0xa0 && c < 0xe0) || (dir === -1 && (c === 0xa0 || c === 0xf0))) {
       g.say(0x2d19); // "Blocked!\n"
-    } else if (x === s.actors[1].x && y === s.actors[1].y && dir === 1) {
+    } else if (x === actor(g, 1).x && y === actor(g, 1).y && dir === 1) {
       // Bump to act (the port's): advancing into the creature attacks it.
       queueKeys(0x41);
       took = 0;
-    } else if (x === s.actors[1].x && y === s.actors[1].y) {
+    } else if (x === actor(g, 1).x && y === actor(g, 1).y) {
       g.say(0x2d23); // "Blocked!\n"
     } else {
       state.footstep = 0xf;
@@ -1111,7 +1130,7 @@ async function move(g: Game, key: number, here: number): Promise<number> {
  */
 function worthALook(g: Game, x: number, y: number): boolean {
   const s = g.s;
-  if (x === s.actors[1].x && y === s.actors[1].y) return true;
+  if (x === actor(g, 1).x && y === actor(g, 1).y) return true;
   const kind = kindOf(s.dungeon[cellIndex(x, y, s.level)]);
   if (kind === 'rock' || kind === 'rubble') return !inTheDark(g);
   return kind !== 'floor' && kind !== 'door';
@@ -1158,6 +1177,14 @@ async function dungeonKey(g: Game): Promise<number> {
     if (g.options.tileSet !== 'standard' || (pass++ & 1) === 0) {
       g.cycles.step();
       animateParty(); // the leader's walk, for the Standard look's map
+    }
+    // A look chosen anew, or its tiles or skin come (pageHooks.ts: the view dirty): the whole view drawn again in it,
+    // its near walls too, as at first - and the map beside it, drawn every tick, follows.
+    if (g.viewDirty !== 0) {
+      first = true;
+      g.viewDirty = 0;
+      // Its sign's colours and its light, the new look's.
+      g.p.fx.dungeonTint?.(g.s.mapId > 0x20 && g.s.mapId < 0x80 ? g.s.mapId - 0x20 : 0);
     }
     // With the whole-level map up the view is shown small, all of it copied at every tick (dungeonMap.ts): its near
     // walls drawn every time too, which the view in its own place draws only at first, never animating.
@@ -1604,11 +1631,6 @@ export async function searchInDungeon(g: Game): Promise<void> {
       return;
     }
     drawDungeon(g, true);
-    if (g.options.tileSet === 'standard' && fx.transferScaled) {
-      // The Standard look's view is grown to the map's square: grown so on page 1 itself, where the dissolve takes
-      // it from.
-      fx.transferScaled(1, 1, 0x10, 0xe, 0xaf, 0xb2, 8, 8, SQUARE, SQUARE);
-    }
     await fx.reveal(8, 8, 0xb7, 0xb7, undefined, SEARCH_REVEAL_MS);
     fx.page(0);
   };
@@ -1876,14 +1898,14 @@ export async function attackInDungeon(g: Game): Promise<number> {
   g.say(0x6caa); // "Attack\n"
   const x = (stepX(g)[s.facing] + s.x) & 7;
   const y = (stepY(g)[s.facing] + s.y) & 7;
-  if (x !== s.actors[1].x || y !== s.actors[1].y) {
+  if (x !== actor(g, 1).x || y !== actor(g, 1).y) {
     g.say(0x6cb2); // "What?\n"
     return 0;
   }
   s.combatFlags = 2;
   corridorWalls(g);
   corridorMap(g);
-  await specialMap(g, 2, s.actors[1].b5, 0);
+  await specialMap(g, 2, actor(g, 1).b5, 0);
   if (s.exitDir === 5) {
     if (s.level !== 0) s.level--;
     else dungeonExitNow(g);

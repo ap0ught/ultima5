@@ -12,6 +12,8 @@
  */
 
 import type { Occasion } from '../audio/soundtracks.ts';
+import type { ChromeTone } from '../ui/framebuffer.ts';
+import type { ChoiceLayout } from '../ui/storyText.ts';
 import type { Text } from '../ui/text.ts';
 import type { Appearance } from './appearance.ts';
 
@@ -48,6 +50,9 @@ export const SAVE_NOW = 0x109;
 
 /** Play the harpsichord, as a command: its keyboard (harpsichord.ts), from Play or a walk into it (apart from menu.ts's own 0x104-0x10c). */
 export const HARPSICHORD = 0x106;
+/** Solo Mode and Cancel Solo, from the command menu in a fight (solo.ts). */
+export const SOLO = 0x10e;
+export const SOLO_OFF = 0x10f;
 
 /**
  * The harpsichord's keyboard as the screen draws it over the view (Draw.harpsichord, harpsichord.ts): in the box at
@@ -191,9 +196,10 @@ export interface Draw {
    * The game's screen (frame, panels, menus) is up, or not (the intro and ending's full pictures): the Standard look
    * themes the first only - from row `fromRow` down. With `only` (EGA pixels, inclusive), that rectangle is added to
    * what is themed, `on` and `fromRow` as they were (the whole of it, if nothing was): a dialog's own frame at the
-   * title, over a picture whose blue is its own.
+   * title, over a picture whose blue is its own - in `tone`, where given, not the copper (menu.ts, the title's
+   * dialogs in blue, its warnings in purple).
    */
-  chrome?(on: boolean, fromRow?: number, only?: [number, number, number, number]): void;
+  chrome?(on: boolean, fromRow?: number, only?: [number, number, number, number], tone?: ChromeTone): void;
   /**
    * A dialog's box over the map, in the EGA's pixels (x1, y1, x2, y2), whose blue border the Standard look draws as
    * the frame's copper, as it does a menu's at the map's edge; null once the view is drawn again.
@@ -243,6 +249,11 @@ export interface Draw {
    */
   warn?(x: number, y: number): void;
   /**
+   * Keep what is drawn from now on out of `boxes` (EGA pixels, inclusive: Game.covers) until masked again or null - a
+   * fight's marks kept off a menu or the townsman's words over the view (combat.ts drawCombatMarks).
+   */
+  mask?(boxes: readonly (readonly [number, number, number, number])[] | null): void;
+  /**
    * One step of drawing `tile` into cell (x, y) a pixel at a time: step 0
    * is the top-left pixel, then an 8-bit LFSR (mask 0xb8) picks the rest
    * (u5d GRAP_BUF_PutTileRevealStep).
@@ -268,9 +279,24 @@ export interface Effects {
   /** Picture `i` of a picture file's contents; flags 1 flip vertically, 2 horizontally. */
   /**
    * Picture `i` of a picture file. `style` says what it is, for a look that draws it its own way: 'dungeon' for the
-   * corridor's walls, 'thing' for what stands in it, 'creature' for a half of its wandering creature.
+   * corridor's walls, 'thing' for what stands in it, 'creature' for a half of its wandering creature, 'scene' for a
+   * game's scene that asks to be toned as Remastered's tiles are (the Standard look's, standardPictures.ts toned);
+   * `name` the file's name, for a machine's skin to draw its own (skins.ts).
    */
-  image(res: Uint8Array, i: number, x: number, y: number, flags?: number, style?: 'dungeon' | 'thing' | 'creature'): void;
+  image(
+    res: Uint8Array,
+    i: number,
+    x: number,
+    y: number,
+    flags?: number,
+    style?: 'dungeon' | 'thing' | 'creature' | 'scene',
+    name?: string,
+  ): void;
+  /**
+   * Whether the corridor's view is being drawn (true) or done (false): a machine's skin draws its lines and dots in
+   * its own ink meanwhile. True back where a skin is set.
+   */
+  viewInk?(on: boolean): boolean;
   /**
    * Pixels (x1, y1)-(x2, y2) of page `from` shrunk or grown into the box (dx, dy, dw, dh) of page `to` (the dungeon's
    * view made small, or grown to the map's square); the box's columns `clipFrom` to `clipTo` alone, where given.
@@ -294,6 +320,8 @@ export interface Effects {
    * `readSign(null)` is sign `key` - its place and the way it is seen from - read as far as it is since first shown.
    */
   readSign?(key: string | null, read?: boolean): void;
+  /** The colour number of the Retro sign's runes, on black, in the look chosen (skins.ts signRunes); null for white. */
+  signRunes?(): number | null;
   /** The colour runes printed from now read into English in (0xRRGGBB), or null for their own (runeWords.ts). */
   readInk?(rgb: number | null): void;
   /**
@@ -341,10 +369,11 @@ export interface Effects {
   /** The step before the one on show of the page last set by prose, in its place: its words, or null at the first. */
   proseBack?(): string | null;
   /**
-   * The gypsy's question set the Standard look's way on page 0: each answer under its bowl, grey, or white for the
-   * one `lit` (0 the left, 1 the right, -1 neither), the question under them. False as for prose.
+   * The gypsy's question set the Standard look's way on page 0, where the game's `layout` puts it (ui/storyText.ts
+   * ChoiceLayout; Ultima V's ULTIMA5_CHOICE: each answer under its bowl, the question between them): each answer
+   * grey, or white for the one `lit` (0 the left, 1 the right, -1 neither). False as for prose.
    */
-  choice?(question: string, left: string, right: string, lit: number): boolean;
+  choice?(question: string, left: string, right: string, lit: number, layout: ChoiceLayout): boolean;
   /**
    * A figure (an actor's tile, at EGA pixel x, y, fitted by all its frames into a square of `size` EGA pixels, 16 if
    * not given) and a fire's shimmer (a rectangle of EGA pixels) drawn over page 0 as it stood when the first scene was
@@ -395,6 +424,13 @@ export interface Effects {
     ground?: number,
     place?: Place,
   ): void;
+  /**
+   * The Standard look's figure `tile` (as figures are drawn, see-through about it) grown to `size` EGA pixels a side
+   * with its top-left at (px, py), on page 0, over what the page has there - a scene's own ground, which tileLarge's
+   * square would cover; only what falls within `clip` (EGA pixels, inclusive) is drawn, so a thing rising out of the
+   * ground is cut at it. Nothing in the PC (1988) look.
+   */
+  figureLarge?(tile: number, px: number, py: number, size: number, clip: [number, number, number, number]): void;
   moongatePx(rows: number, px: number, py: number): void;
   revealPx(tile: number, px: number, py: number, step: number): void;
 }
@@ -418,6 +454,12 @@ export interface Sound {
    * Absent where there is no such set.
    */
   cue?(name: string, whole?: boolean): Promise<void>;
+  /**
+   * A game's own effect by name, called with `arg` (ui/sound.ts GameEffects), where a game names its effects rather
+   * than calling Ultima V's routines by their numbers: as its PC speaker sounded it in Upgrade (2001), as the suite has
+   * it in the others; waited as the game says. Absent where there is no such set; nothing for a game that names none.
+   */
+  named?(name: string, arg?: number): Promise<void>;
   /**
    * How near what the next ambient call sounds is - a waterfall, a fountain, a clock - in squares, squared (frame.ts
    * ambientSound), told just before it; where its level follows it. Absent where nothing does.
@@ -463,6 +505,11 @@ export interface Platform {
   sleep(ms: number): Promise<void>;
   /** The page's clock, in milliseconds (performance.now); absent where nothing runs in time (the tests' platform). */
   now?(): number;
+  /**
+   * When the key `pollKey` or `waitKey` last gave was pressed, by `now`: a key read late (one waiting while the
+   * fight went on) is timed by its press, not its reading. Absent where nothing runs in time.
+   */
+  pressedAt?(): number;
   /**
    * `draw` done unseen, `shown` standing for each frame it would show: what a first showing costs (a picture's
    * restyling, a shape of the frame's copper) paid now rather than as the frame comes. Both pages blank after.

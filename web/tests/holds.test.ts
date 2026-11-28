@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { K } from '../src/game/io.ts';
 import { noteScene } from '../src/game/input.ts';
 import { GamepadInput } from '../src/ui/gamepad.ts';
-import { HOLD_FIRST_MS, Holds, INPUT_PACES } from '../src/ui/holds.ts';
+import { HOLD_FIRST_MS, Holds, INPUT_PACES, losesKeyUps } from '../src/ui/holds.ts';
 import { DEFAULTS, normaliseOptions } from '../src/game/settings.ts';
 import { newGame } from './helpers.ts';
 
@@ -24,6 +24,10 @@ describe('a held key', () => {
     const hold = () => holds.hold('key:ArrowRight', () => repeats.push(Date.now()));
     return { holds, repeats, hold, setBusy: (b: boolean) => (busy = b), flushed: () => flushed };
   };
+
+  it("waits about as long as a system's own key repeat before a held key's first repeat: 400 ms", () => {
+    expect(HOLD_FIRST_MS).toBe(400);
+  });
 
   it("repeats at the game's pace, the first after HOLD_FIRST_MS, until let go", async () => {
     const { holds, repeats, hold } = setup();
@@ -124,7 +128,9 @@ describe("a gamepad's held direction", () => {
     expect(sent[0]).toEqual([K.Right, 0]);
     expect(sent[1][1]).toBeGreaterThanOrEqual(HOLD_FIRST_MS);
     for (let i = 2; i < sent.length; i++) expect(sent[i][1] - sent[i - 1][1]).toBeGreaterThanOrEqual(INPUT_PACES.slow);
-    expect(sent.length).toBe(1 + 1 + Math.floor((1000 - 256) / 208));
+    // Read a frame (16 ms) at a time: the first repeat at the first frame past HOLD_FIRST_MS, each after a frame past the pace.
+    const first = Math.ceil(HOLD_FIRST_MS / 16) * 16;
+    expect(sent.length).toBe(1 + 1 + Math.floor((1000 - first) / 208));
   });
 
   it('sends no repeat while the game is busy', () => {
@@ -184,5 +190,34 @@ describe('the settings', () => {
     expect(DEFAULTS.smoothMotion).toBe(true);
     expect(normaliseOptions({ maxInput: 'warp' as never, smoothMotion: 'yes' as never })).toEqual({});
     expect(normaliseOptions({ maxInput: 'fast', smoothMotion: false })).toEqual({ maxInput: 'fast', smoothMotion: false });
+  });
+});
+
+/** Where a key-up may be lost, a key held is vouched for by the system's repeats; elsewhere it repeats whatever they do. */
+describe('where key-ups may be lost', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("is Android's browser and web view alone", () => {
+    expect(losesKeyUps('Mozilla/5.0 (Linux; Android 14; Pixel 8; wv) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36')).toBe(true);
+    expect(losesKeyUps('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0 Safari/537.36')).toBe(false);
+    expect(losesKeyUps('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36 Electron/38.0')).toBe(
+      false,
+    );
+    expect(losesKeyUps('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36')).toBe(false);
+  });
+
+  it('elsewhere, a key held repeats with the system repeating slowly, or not at all', async () => {
+    const holds = new Holds(
+      () => true,
+      () => undefined,
+      () => Date.now(),
+    );
+    const repeats: number[] = [];
+    // Not vouched for (seen false): no system repeat ever comes, as with key repeat off.
+    holds.hold('key:ArrowRight', () => repeats.push(Date.now()), false);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(repeats.length).toBeGreaterThan(10);
+    holds.letGo('key:ArrowRight');
   });
 });

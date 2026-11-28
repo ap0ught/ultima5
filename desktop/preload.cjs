@@ -6,7 +6,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('u5native', {
   // The app's own version (main.cjs app.getVersion()), for the edition's name in Settings and on the title.
   version: () => ipcRenderer.sendSync('app-version'),
-  scanForGameFiles: (names) => ipcRenderer.invoke('scan-game-files', names),
+  // The names the page asks for, and a pattern for the other files to read beside them (gameFiles.ts GameSpec.extra).
+  scanForGameFiles: (names, extra) => ipcRenderer.invoke('scan-game-files', names, extra),
   importFiles: {
     list: () => ipcRenderer.invoke('list-import-files'),
     read: (name) => ipcRenderer.invoke('read-import-file', name),
@@ -35,12 +36,16 @@ contextBridge.exposeInMainWorld('u5native', {
     launch: () => ipcRenderer.sendSync('steam-launch'),
     // Steam's libraries and Ultima V in them, found whether or not Steam launched the app (main.cjs steamFind).
     find: () => ipcRenderer.sendSync('steam-find'),
-    gameFiles: (names) => ipcRenderer.invoke('steam-game-files', names),
+    gameFiles: (names, extra) => ipcRenderer.invoke('steam-game-files', names, extra),
     // The Steam (beta) menu (main.cjs steamStatus): what was found of Steam, and the launch line to copy.
     status: () => ipcRenderer.invoke('steam-status'),
     launchLine: () => ipcRenderer.invoke('steam-launch-line'),
     // Whether Steam's saved launch line is this copy's: { state: 'correct' | 'missing' | 'not-seen' | 'stale' | 'twice', bothLinux }, or null (main.cjs steamLineState).
     lineState: () => ipcRenderer.invoke('steam-line-state'),
+    // macOS Sync's fix: Steam's cloud rules for the game given MacOS (closing Steam), the saves Steam sent to Windows
+    // alone re-marked (main.cjs fixSync): what to say. And whether Cloud saves made here reach a Mac (main.cjs syncState).
+    fixCloud: () => ipcRenderer.invoke('steam-fix-cloud'),
+    sync: () => ipcRenderer.sendSync('steam-sync'),
     // The plain-text report for testers to paste into an issue (main.cjs reportFacts, steamReport.cjs). The page gives
     // what only it knows: { filesFrom, required } (web/src/install/sources.ts reportArgs).
     report: (page) => ipcRenderer.invoke('steam-report', page),

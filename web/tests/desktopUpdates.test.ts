@@ -3,6 +3,8 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import brand from '../../desktop/brand.cjs';
+import { builderConfig } from '../../desktop/builderConfig.cjs';
 import {
   applyUpdate,
   checkForUpdates,
@@ -22,22 +24,47 @@ import {
 
 /** Updates from the GitHub releases (desktop/updates.cjs). */
 describe('the desktop app’s updates', () => {
-  const kind = (platform: string, env: Record<string, string> = {}, packaged = true, argv: string[] = []) =>
-    updateKind({ packaged, platform, env, argv });
+  const kind = (
+    platform: string,
+    env: Record<string, string> = {},
+    packaged = true,
+    argv: string[] = [],
+    selfUpdate = false,
+    inApplications = false,
+  ) => updateKind({ packaged, platform, env, argv, selfUpdate, inApplications });
 
   it('install themselves where electron-updater can replace the copy: the Windows installer’s, the AppImage', () => {
     expect(kind('win32')).toBe('auto');
     expect(kind('linux', { APPIMAGE: '/home/deck/Ultima-V.AppImage' })).toBe('auto');
   });
 
-  it('are told of where it cannot: macOS (unsigned), the Windows portable .exe', () => {
+  it('are told of where it cannot: the Windows portable .exe, and a Mac build not signed for release', () => {
     expect(kind('darwin')).toBe('notice');
+    expect(kind('darwin', {}, true, [], false, true)).toBe('notice'); // ad hoc (a local or a fork's build), in Applications
     expect(kind('win32', { PORTABLE_EXECUTABLE_DIR: 'D:\\\\Games' })).toBe('notice');
+  });
+
+  it('on a Mac, install themselves in a release build run from Applications - told of where run from elsewhere', () => {
+    expect(kind('darwin', {}, true, [], true, true)).toBe('auto');
+    // From the disk image, or Downloads (macOS runs it from a read-only copy there): the app cannot be replaced.
+    expect(kind('darwin', {}, true, [], true, false)).toBe('notice');
+    expect(kind('darwin', {}, true, ['--no-update-check'], true, true)).toBe('none');
   });
 
   it('in the Flatpak, go through its update portal (flatpakUpdates.cjs)', () => {
     expect(kind('linux', { FLATPAK_ID: 'com.synthwavepixel.ultima5', APPIMAGE: '/x' })).toBe('flatpak');
     expect(kind('linux', { container: 'flatpak' })).toBe('flatpak');
+  });
+
+  it('are only told of with --no-auto-update, on every desktop build - nothing downloaded or installed', () => {
+    const no = ['--no-auto-update'];
+    expect(kind('linux', { APPIMAGE: '/home/deck/ultima5-sp-x86_64.AppImage' }, true, no)).toBe('notice');
+    expect(kind('win32', {}, true, no)).toBe('notice');
+    expect(kind('darwin', {}, true, no, true, true)).toBe('notice');
+    expect(kind('linux', { FLATPAK_ID: 'com.synthwavepixel.ultima5' }, true, no)).toBe('notice');
+    // --no-update-check still says nothing at all; unpackaged, nothing either way.
+    expect(kind('win32', {}, true, [...no, '--no-update-check'])).toBe('none');
+    expect(kind('win32', {}, false, no)).toBe('none');
   });
 
   it('are left alone unpackaged, and when told not to look', () => {
@@ -132,6 +159,39 @@ describe('the desktop app’s updates', () => {
     }
   });
 
+  it('on a Mac, look for a release build with electron-updater, and tell of a newer release where it fails', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'u5-updates-'));
+    const was = { platform: process.platform };
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    const path = createRequire(join(process.cwd(), '../desktop/updates.cjs')).resolve('electron-updater');
+    const real = require.cache[path];
+    let looked = 0;
+    let failed: (e: Error) => void = () => {};
+    const autoUpdater = {
+      on: (name: string, fn: typeof failed) => name === 'error' && (failed = fn),
+      checkForUpdates: async () => {
+        looked++;
+        failed(new Error('Code signature did not match'));
+        throw new Error('Code signature did not match');
+      },
+    };
+    require.cache[path] = { id: path, filename: path, loaded: true, exports: { autoUpdater } } as never;
+    try {
+      const electron = {
+        app: { isPackaged: true, getVersion: () => '1.1.10', getPath: () => dir, isInApplicationsFolder: () => true },
+        net: { fetch: async () => ({ ok: true, json: async () => ({ tag_name: 'v1.1.12' }) }) },
+      };
+      await checkForUpdates({ electron, quiet: false, file: join(dir, 'updates.json'), selfUpdate: true });
+      expect(looked).toBe(1);
+      expect(currentOffer()).toEqual({ kind: 'release', version: '1.1.12', current: '1.1.10', told: false });
+    } finally {
+      if (real) require.cache[path] = real;
+      else delete require.cache[path];
+      Object.defineProperty(process, 'platform', { value: was.platform });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('in a Steam launch, only install a downloaded build as the game quits: no restart into it', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'u5-updates-'));
     const was = { platform: process.platform };
@@ -145,11 +205,21 @@ describe('the desktop app’s updates', () => {
       allowPrerelease: true,
       on: (name: string, fn: typeof downloaded) => name === 'update-downloaded' && (downloaded = fn),
       checkForUpdates: async () => null,
-      quitAndInstall: () => void installs++,
+      quitAndInstall: () => void (installs++, order.push('install')),
     };
+    const order: string[] = [];
     require.cache[path] = { id: path, filename: path, loaded: true, exports: { autoUpdater } } as never;
     try {
-      const electron = { app: { isPackaged: true, getVersion: () => '1.1.10', getPath: () => dir, quit: () => {} }, net: {} };
+      const electron = {
+        app: {
+          isPackaged: true,
+          getVersion: () => '1.1.10',
+          getPath: () => dir,
+          quit: () => {},
+          releaseSingleInstanceLock: () => void order.push('release'),
+        },
+        net: {},
+      };
       await checkForUpdates({ electron, quiet: false, file: join(dir, 'updates.json'), steam: true });
       downloaded({ version: '1.1.12' });
       expect(autoUpdater.autoInstallOnAppQuit).toBe(true);
@@ -162,6 +232,8 @@ describe('the desktop app’s updates', () => {
       expect(currentOffer()?.onQuit).toBeUndefined();
       expect(applyUpdate({ electron })).toBe(true);
       expect(installs).toBe(1);
+      // The one-copy lock let go before the new version starts, so that it isn't turned away as a second copy.
+      expect(order).toEqual(['release', 'install']);
     } finally {
       if (real) require.cache[path] = real;
       else delete require.cache[path];
@@ -172,10 +244,11 @@ describe('the desktop app’s updates', () => {
 
   it('the AppImage’s file name carries no version, so an update overwrites it in place', () => {
     const pkg = JSON.parse(readFileSync(join(import.meta.dirname, '..', '..', 'desktop', 'package.json'), 'utf8')) as {
-      build: { appImage: { artifactName: string } };
+      build: Record<string, unknown>;
     };
-    expect(pkg.build.appImage.artifactName).toBe('ultima5-sp-${arch}.${ext}');
-    expect(pkg.build.appImage.artifactName).not.toContain('${version}');
+    const { appImage } = builderConfig(pkg.build, '1.0.3');
+    expect(appImage.artifactName).toBe(`${brand.appImage}-\${arch}.\${ext}`);
+    expect(appImage.artifactName).not.toContain('${version}');
   });
 
   it('register no appimage-filename-updated handler: the AppImage keeps its path', async () => {

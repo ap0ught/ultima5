@@ -23,10 +23,13 @@
 import { carve, plate, type CarveStyle } from './carve.ts';
 import { GLYPH_SIZE, type Font } from '../data/font.ts';
 import { EGA_PALETTE } from '../data/tiles.ts';
+import type { FrameSkin, SignStyle, SkinOver } from './skins.ts';
 import type { BitPicture, Picture } from '../data/images.ts';
 import type { Figure, Mark, Place } from '../game/io.ts';
 import { EXTRA_RGB } from './colours.ts';
 import { DISSOLVE_MS, DISSOLVE_ORDER, HOLD_MS, RuneReveal, STAGGER_MS, type RuneCell } from './runeReveal.ts';
+import { dosLetterMask } from './dosLetter.ts';
+import { evenStrokes } from './runeStrokes.ts';
 import { SIGN_WALL, WALLS, signLayout } from './signLayout.ts';
 import type { Run } from './storyText.ts';
 
@@ -37,7 +40,7 @@ export const TILE_X = 8;
 export const TILE_Y = 8;
 
 /** How a picture shows on the colour page, if not in its EGA colours (Framebuffer.image). */
-export type ImageOver = { kind: 'rgba'; px: Uint32Array; width: number; scale: number };
+export type ImageOver = { kind: 'rgba'; px: Uint32Array; width: number; scale: number } | SkinOver;
 
 /** A line of the story's words over a page: its run, the box it covers (colour page pixels, x1 y1 inclusive, x2 y2 not), and how much of it shows. */
 export interface Words {
@@ -148,7 +151,7 @@ export interface TileArt {
    */
   draw(page: Uint32Array, tile: number, x: number, y: number, ground?: number, place?: Place, tint?: number, floor?: number): void;
   /**
-   * Whether every tile is drawn as a whole square, a figure's ground and all (the PC EGA and Apple ][ tiles, black
+   * Whether every tile is drawn as a whole square, a figure's ground and all (the PC EGA, Apple and C64 tiles, black
    * round their figures), and never over the `ground` it is given: Smooth motion then glides a figure's square whole
    * (viewGlide.ts). Absent: figures are drawn over their ground.
    */
@@ -261,6 +264,11 @@ export class Framebuffer {
    * rules below allow: the dialogs' own frames at the title, one over another, above the rows the copper runs from.
    */
   chromeAlso: [number, number, number, number][] = [];
+  /**
+   * The title's dialogs' frames in a tone of their own (EGA pixels, inclusive), not the place's: blue, or a warning's
+   * purple, over its copper (menu.ts). The last given is over those before it.
+   */
+  chromeToned: { at: [number, number, number, number]; tone: ChromeTone }[] = [];
 
   /** The first row the frame may be on: where the copper runs from, or a dialog's frame above it. */
   private get chromeTop(): number {
@@ -274,6 +282,16 @@ export class Framebuffer {
   carve: CarveStyle = 'groove';
   /** The colour they are cut in (0xRRGGBB, colours.ts signInk): the dungeon's; 0 for the cut's own stone. */
   signInk = 0;
+  /**
+   * The sign in a look's own colours (skins.ts signStyleFor), flat: its plate, border and bolts, its runes painted, not
+   * cut; null for Remastered's, the cobbles' plate and its runes carved in the dungeon's colour (signInk).
+   */
+  signStyle: SignStyle | null = null;
+  /**
+   * The sixteen EGA colours as a machine's skin shows what is drawn in lines and dots (skins.ts Skin.ink: the
+   * corridor's edges, a field's crackle), while its view is drawn; null for the EGA's own.
+   */
+  lineInk: Uint32Array | null = null;
   private pulse: { saved: Uint32Array; shown: Uint32Array } | null = null;
   readonly hi = [new Uint32Array(HI_WIDTH * HI_HEIGHT), new Uint32Array(HI_WIDTH * HI_HEIGHT), new Uint32Array(HI_WIDTH * HI_HEIGHT)];
   /** Each page's story words, set over it by the screen (page 0's, as it shows it). */
@@ -286,6 +304,11 @@ export class Framebuffer {
    * every glyph is drawn on the colour page.
    */
   letterOf?: ((font: number, code: number) => { face: Face; text: string } | null) | undefined;
+  /**
+   * The game's own letters and figures, its 8-by-8 glyphs as 1988 drew them (Appearance > Font: DOS): not the tile
+   * set's smoothed lettering (art.glyph), in either look. Its symbols are still drawn as the look draws them.
+   */
+  dosLetters = false;
   /** A letter as a stencil `side` square (32 unless given), nonzero the ink (a sign carved into a wall). */
   letterMask?: ((face: Face, text: string, side?: number) => Uint8Array | null) | undefined;
   /** The tile art the colour pages use (the EGA tiles doubled until one is set). */
@@ -518,10 +541,30 @@ export class Framebuffer {
     for (let r = 0; r < HI; r++) page.fill(rgba, o + r * HI_WIDTH, o + r * HI_WIDTH + HI);
   }
 
+  /**
+   * Boxes over the view (EGA pixels, inclusive) that what is drawn keeps out of while they are set (`mask`): a fight's
+   * marks under a menu or the townsman's words (combat.ts drawCombatMarks). None, mostly.
+   */
+  private masks: readonly (readonly [number, number, number, number])[] = [];
+
+  /** Keep what is drawn from now on out of `boxes` (EGA pixels, inclusive), until masked again or null. */
+  mask(boxes: readonly (readonly [number, number, number, number])[] | null): void {
+    this.masks = boxes ?? [];
+  }
+
+  /** Whether colour-page pixel (px, py) lies in a masked box. */
+  private masked(px: number, py: number): boolean {
+    if (this.masks.length === 0) return false;
+    const x = Math.floor(px / HI);
+    const y = Math.floor(py / HI);
+    return this.masks.some(([a, b, c, d]) => x >= a && x <= c && y >= b && y <= d);
+  }
+
   private put(x: number, y: number, c: number): void {
+    if (this.masks.length > 0 && this.masked(x * HI, y * HI)) return;
     if (x >= 0 && x < WIDTH && y >= 0 && y < HEIGHT) {
       this.px[y * WIDTH + x] = c & 15;
-      this.block(this.hx, x, y, EGA_RGBA[c & 15]);
+      this.block(this.hx, x, y, (this.lineInk ?? EGA_RGBA)[c & 15]);
       if (this.emitting) for (let r = 0; r < HI; r++) for (let k = 0; k < HI; k++) this.shineAt((y * HI + r) * HI_WIDTH + x * HI + k);
     }
   }
@@ -633,7 +676,7 @@ export class Framebuffer {
         const out = Math.hypot(dx, dy) - r;
         const edge = Math.min(px + 0.5 - left, left + size - px - 0.5, py + 0.5 - top, top + size - py - 0.5);
         const depth = dx > 0 && dy > 0 ? -out : edge;
-        if (out <= 0 && depth <= stroke) h[py * HI_WIDTH + px] = rgba;
+        if (out <= 0 && depth <= stroke && !this.masked(px, py)) h[py * HI_WIDTH + px] = rgba;
       }
     }
     this.dirty = true;
@@ -683,7 +726,7 @@ export class Framebuffer {
         for (let dx = 0; dx < g; dx++) {
           const px = px0 + dx;
           const py = py0 + dy;
-          if (px < lo || px >= hi || py < lo || py >= hi) continue;
+          if (px < lo || px >= hi || py < lo || py >= hi || this.masked(px, py)) continue;
           const i = py * HI_WIDTH + px;
           h[i] = half ? halfDark(h[i]) : colour;
         }
@@ -740,7 +783,7 @@ export class Framebuffer {
         const dy = Math.max(Math.abs(py + 0.5 - cy) - (hh - r), 0);
         const out = Math.hypot(dx, dy) - r;
         const i = py * HI_WIDTH + px;
-        if (out > g) continue;
+        if (out > g || this.masked(px, py)) continue;
         if (out > 0) h[i] = halfDark(h[i]);
         else if (!punched(px + 0.5, py + 0.5)) h[i] = red;
       }
@@ -1007,7 +1050,9 @@ export class Framebuffer {
       set && !onWall
         ? null
         : font === 0
-          ? (this.art.glyph?.(c7) ?? (this.art.fineSymbol?.(c7) ? this.smooth(0, c7) : null))
+          ? this.dosLetters && c7 >= 0x20 && c7 <= 0x7a
+            ? null
+            : (this.art.glyph?.(c7) ?? (this.art.fineSymbol?.(c7) ? this.smooth(0, c7) : null))
           : english && again
             ? (this.carved('english', c7) ?? english)
             : font === 1 && this.art.fineRunes
@@ -1046,7 +1091,9 @@ export class Framebuffer {
       // A sign on the wall: its letter cut into it (carve.ts).
       const mask = new Uint8Array(size * size);
       for (let i = 0; i < mask.length; i++) mask[i] = (over ? over(i) : ink[i]) ? 1 : 0;
-      const cut = carve(mask, wall, side, this.carve, on, this.signInk ? rgba(this.signInk) : 0);
+      const cut = this.signStyle
+        ? carve(mask, wall, side, 'paint', on, rgba(this.signStyle.ink))
+        : carve(mask, wall, side, this.carve, on, this.signInk ? rgba(this.signInk) : 0);
       for (let r = 0; r < side; r++) page.set(cut.subarray(r * side, r * side + side), (y + r) * HI_WIDTH + x);
       return;
     }
@@ -1087,6 +1134,14 @@ export class Framebuffer {
       bits = this.smoothed[font][code] = epx(epx(plain, 8, 8, true), 16, 16, true);
     }
     return bits;
+  }
+
+  /** A glyph of the game's as it is, 8 by 8 (nonzero the ink): DOS's letters, at its own grain. */
+  private plain(font: number, code: number): Uint8Array {
+    const rows = this.fonts[font].rows;
+    const out = new Uint8Array(64);
+    for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) out[r * 8 + c] = rows[code * 8 + r] & (0x80 >> c) ? 1 : 0;
+    return out;
   }
 
   /** A symbol of the game's at the lettering's grain (32 by 32, nonzero the ink): the shape the screen fills. */
@@ -1149,9 +1204,7 @@ export class Framebuffer {
     // pixels, a letter `side` of them across, each on that grid, as the plate is drawn.
     const side = Math.round((cell * HI) / GRAIN);
     const shapes = letters.map((l) =>
-      l.code >= 0x41 && l.code <= 0x5f
-        ? [mask('runes', RUNE_LETTER[l.code - 0x41], side), mask('mono', RUNE_ENGLISH[l.code - 0x41], side)]
-        : [null, null],
+      l.code >= 0x41 && l.code <= 0x5f ? [this.runeShape(l.code, side), this.englishShape(l.code, side)] : [null, null],
     );
     if (shapes.some(([r, e], n) => letters[n].code >= 0x41 && letters[n].code <= 0x5f && (!r || !e))) return false;
     if (read && key !== this.sign.key) this.sign = { key, since: performance.now() };
@@ -1189,9 +1242,10 @@ export class Framebuffer {
     const on = (v: number): number => Math.round((v * HI) / GRAIN) * GRAIN;
     if (this.signPlate && letters.length) {
       const [x1, y1, x2, y2] = [board.x1, board.y1, board.x2, board.y2].map(on);
-      plate(dst, stride, x1 - ox, y1 - oy, x2 - x1, y2 - y1, HI);
+      plate(dst, stride, x1 - ox, y1 - oy, x2 - x1, y2 - y1, HI, 1, this.signStyle ?? undefined);
     }
-    const [white, tint] = [colourRGBA(15), this.signInk ? rgba(this.signInk) : 0];
+    const [white, tint] = [colourRGBA(15), this.signStyle ? rgba(this.signStyle.ink) : this.signInk ? rgba(this.signInk) : 0];
+    const style = this.signStyle ? 'paint' : this.carve;
     letters.forEach((l, n) => {
       const shape = shapeOf(n);
       if (!shape) return;
@@ -1199,7 +1253,7 @@ export class Framebuffer {
       // The wall under it a square at a time (each square's top left pixel), cut, and put back a square at a time.
       const wall = new Uint32Array(side * side);
       for (let r = 0; r < side; r++) for (let c = 0; c < side; c++) wall[r * side + c] = dst[(y + r * GRAIN) * stride + x + c * GRAIN];
-      const cut = carve(shape, wall, side, this.carve, white, tint);
+      const cut = carve(shape, wall, side, style, white, tint);
       for (let r = 0; r < side; r++)
         for (let c = 0; c < side; c++)
           for (let dy = 0; dy < GRAIN; dy++) {
@@ -1211,6 +1265,33 @@ export class Framebuffer {
     });
   }
 
+  /** The runes' shapes on a sign, by rune and size, made once each (runeShape). */
+  private readonly runeShapes = new Map<string, Uint8Array | null>();
+
+  /**
+   * Rune `code` (RUNES.CH's, 0x41 to 0x5f) as a sign draws it, `side` of its dots a side: the rune font's letter set
+   * four times as fine and drawn again in even strokes, two dots wide (runeStrokes.ts) - its shape the font's, none of
+   * its strokes clumped. Null where the font is not to hand.
+   */
+  private runeShape(code: number, side: number): Uint8Array | null {
+    const key = `${code}:${side}`;
+    if (this.runeShapes.has(key)) return this.runeShapes.get(key) ?? null;
+    const fine = this.letterMask?.('runes', RUNE_LETTER[code - 0x41], side * 4) ?? null;
+    const shape = fine && evenStrokes(fine, side * 4, side);
+    // A font not loaded yet is not kept as none: asked again, it is made once it is.
+    if (shape) this.runeShapes.set(key, shape);
+    return shape;
+  }
+
+  /**
+   * Rune `code`'s English as a sign read shows it, `side` of its dots a side: in the font chosen (Appearance > Font) -
+   * the game's own 8x8 letters for DOS (dosLetter.ts), else the face the screen sets (SixtyFour, Legible or Dyslexic).
+   */
+  private englishShape(code: number, side: number): Uint8Array | null {
+    const text = RUNE_ENGLISH[code - 0x41];
+    return this.dosLetters ? dosLetterMask(this.fonts[0], text, side) : (this.letterMask?.('mono', text, side) ?? null);
+  }
+
   /** Signs as seen from further off (farSign, sideSign): each drawn flat once, its runes on its plate, and kept. */
   private flats = new Map<string, Flat | null>();
 
@@ -1220,14 +1301,14 @@ export class Framebuffer {
    * faces are not to hand or the sign has no plate. Kept, by the sign and how signs are cut.
    */
   private flatSign(text: string, left: number, top: number): Flat | null {
-    const key = [text, left, top, this.carve, this.signScale, this.signInk, this.signPlate].join('|');
+    const key = [text, left, top, this.carve, this.signScale, this.signInk, this.signPlate, JSON.stringify(this.signStyle)].join('|');
     if (this.flats.has(key)) return this.flats.get(key) ?? null;
     const mask = this.letterMask;
     let flat: Flat | null = null;
     if (mask && this.signPlate) {
       const layout = signLayout(text, left, top, this.signScale);
       const side = Math.round((layout.cell * HI) / GRAIN);
-      const runes = layout.letters.map((l) => (l.code >= 0x41 && l.code <= 0x5f ? mask('runes', RUNE_LETTER[l.code - 0x41], side) : null));
+      const runes = layout.letters.map((l) => (l.code >= 0x41 && l.code <= 0x5f ? this.runeShape(l.code, side) : null));
       if (layout.letters.length && runes.every((r, n) => r || layout.letters[n].code < 0x41 || layout.letters[n].code > 0x5f)) {
         const [w, h] = [(SIGN_WALL.x2 - SIGN_WALL.x1) * HI, (SIGN_WALL.y2 - SIGN_WALL.y1) * HI];
         const [px, ink] = [new Uint32Array(w * h), new Uint8Array(w * h)];
@@ -1432,8 +1513,9 @@ export class Framebuffer {
 
   /**
    * Pixels (x1, y1)-(x2, y2) of page `from` shrunk into the box (dx, dy, dw, dh) of page `to`, both layers: the colour
-   * page's each pixel the average of those it covers, the EGA page's the nearest (the dungeon's view made small, or
-   * grown to the map's square). `clip`, the box's columns alone to be drawn (EGA pixels, inclusive): where only they
+   * page's each pixel the average of those it covers, the EGA page's the nearest (the dungeon's view made small beside
+   * the whole-level map); grown, each pixel the nearest of the source's (the Enhanced view is no longer grown: it is
+   * shown at its own size in the map's square, dungeon.ts showView). `clip`, the box's columns alone to be drawn (EGA pixels, inclusive): where only they
    * were drawn anew at the source.
    */
   transferScaled(from: number, to: number, [x1, y1, x2, y2]: number[], [dx, dy, dw, dh]: number[], clip?: number[]): void {
@@ -1450,13 +1532,23 @@ export class Framebuffer {
     const hs = from === to ? this.hi[from].slice() : this.hi[from];
     const hd = this.hi[to];
     const [SW, SH, DW, DH] = [sw * HI, sh * HI, dw * HI, dh * HI];
-    // Each pixel the source's pixels it covers, each weighed by how much of it they cover: grown by a tenth (the
-    // dungeon's view to the map's square), a pixel is one source pixel or two blended where it straddles them - where
-    // the nearest alone doubled every tenth row and column, and the view's walls and letters came out uneven.
-    const xs = areaTaps(SW, DW);
-    const ys = areaTaps(SH, DH);
     const [from0, to0] = [(c1 - dx) * HI, (c2 - dx + 1) * HI];
     const w = to0 - from0;
+    if (DW >= SW && DH >= SH) {
+      // Grown (the dungeon's view to the map's square, by a tenth): each pixel the nearest of the source's, none
+      // blended - a pixel of the view four or five of the square's, sharp, as the other sets' pictures are drawn.
+      const xs = Int32Array.from({ length: w }, (_, x) => Math.floor(((from0 + x + 0.5) * SW) / DW));
+      for (let y = 0; y < DH; y++) {
+        const row = (y1 * HI + Math.floor(((y + 0.5) * SH) / DH)) * HI_WIDTH + x1 * HI;
+        const out = (dy * HI + y) * HI_WIDTH + dx * HI + from0;
+        for (let x = 0; x < w; x++) hd[out + x] = hs[row + xs[x]];
+      }
+      this.dirty = true;
+      return;
+    }
+    // Shrunk: each pixel the source's pixels it covers, each weighed by how much of it they cover.
+    const xs = areaTaps(SW, DW);
+    const ys = areaTaps(SH, DH);
     // Across first, the source's rows to the square's columns, then down; weights in 256ths, red and blue worked as
     // one number (0x00bb00rr) and green as another.
     const across = new Uint32Array(SH * w);
@@ -1533,6 +1625,27 @@ export class Framebuffer {
               }
             }
           }
+        }
+      }
+    }
+    // A machine's piece (skins.ts): its own pixels, at its own size, over the whole of the picture's place on the
+    // colour page's finer grid (each of its pixels four or five of the grid's where it is smaller, none lost or drawn
+    // twice), the wall left showing where it is clear and drawn where it is not, whatever the EGA picture's mask says -
+    // turned about as the picture is: mirrored from x - 1 (its columns from x + width - 2 back), flipped from y + 1.
+    if (over?.kind === 'skin') {
+      const [w, ht] = [v.width * HI, v.height * HI];
+      const [x0, y0] = [(hflip ? x - 1 : x) * HI, (vflip ? y + 1 : y) * HI];
+      for (let hy = 0; hy < ht; hy++) {
+        const ty = y0 + hy;
+        if (ty < 0 || ty >= HI_HEIGHT) continue;
+        const ry = Math.floor(((hy + 0.5) * over.height) / ht);
+        const sy = vflip ? over.height - 1 - ry : ry;
+        for (let hx = 0; hx < w; hx++) {
+          const tx = x0 + hx;
+          if (tx < 0 || tx >= HI_WIDTH) continue;
+          const rx = Math.floor(((hx + 0.5) * over.width) / w);
+          const c = over.px[sy * over.width + (hflip ? over.width - 1 - rx : rx)];
+          if (c >>> 24 !== 0) h[ty * HI_WIDTH + tx] = c;
         }
       }
     }
@@ -1876,10 +1989,14 @@ export class Framebuffer {
     const out = new Uint32Array(image.data.buffer);
     out.set(this.hi[0]);
     if (this.chrome) {
-      this.copper(out);
-      this.drawTextCaps(out);
+      // A look's own frame, flat, its prompts' arrows with it (flatFrame); else the copper and its arrows over it.
+      if (this.frameSkin) this.flatFrame(out, this.frameSkin);
+      else {
+        this.copper(out);
+        this.drawTextCaps(out);
+      }
       for (const m of this.marks.values()) if (this.markShown(m)) this.drawMark(out, m);
-    }
+    } else if (this.frameSkin) this.flatFrame(out, this.frameSkin);
     this.dirty = false;
   }
 
@@ -1887,7 +2004,10 @@ export class Framebuffer {
   private drawMark(out: Uint32Array, m: { column: number; row: number; code: number; colour: number }): void {
     const c7 = m.code & 0x7f;
     if (this.letterOf?.(0, c7)) return; // set by the screen, over the finished picture (marksShown)
-    const ink = this.art.glyph?.(c7) ?? (this.art.fineSymbol?.(c7) ? this.smooth(0, c7) : null);
+    const ink =
+      this.dosLetters && c7 >= 0x20 && c7 <= 0x7a
+        ? this.plain(0, c7)
+        : (this.art.glyph?.(c7) ?? (this.art.fineSymbol?.(c7) ? this.smooth(0, c7) : null));
     const v = colourRGBA(m.colour);
     const [x0, y0] = [m.column * GLYPH_SIZE * HI, m.row * GLYPH_SIZE * HI];
     if (ink) {
@@ -1910,13 +2030,15 @@ export class Framebuffer {
 
   /** Standard's chrome over the picture: the frame's blue as copper, bevelled by its own shape; white beside it, the rim. */
   private copper(out: Uint32Array): void {
+    this.paintCopper(out, this.chromeEntry());
+  }
+
+  /** The frame's shape as it stands, cut once and kept (copper). */
+  private chromeEntry(): Framebuffer['chromeCache'][number] {
     // What the frame's shape is read from unchanged since the last frame, it is the last frame's: the shape is not
     // worked out again (chromeCells, the whole screen several times over, at every frame - a quarter of the work of
     // walking about).
-    if (!this.chromeInputsChanged() && this.chromeCache.length) {
-      this.paintCopper(out, this.chromeCache[0]);
-      return;
-    }
+    if (!this.chromeInputsChanged() && this.chromeCache.length) return this.chromeCache[0];
     const cls = this.chromeCells();
     // The frame's few shapes - the screen as it stands, with a menu's box, a popup's - each cut once and kept: a
     // menu opened and shut flips between two, and the cut (every pixel of the hi page, several times over) was paid
@@ -1929,20 +2051,77 @@ export class Framebuffer {
     } else if (hit > 0) {
       this.chromeCache.unshift(...this.chromeCache.splice(hit, 1));
     }
-    this.paintCopper(out, this.chromeCache[0]);
+    return this.chromeCache[0];
+  }
+
+  /**
+   * A machine's frame over the picture, flat (skins.ts FrameSkin): the frame's blue in its blue, the white along it in
+   * its white - the PC (1988) layout's, and the Modern layout's 'line' candidate. Kept with the shape, by the colours.
+   */
+  private flatFrame(out: Uint32Array, skin: FrameSkin): void {
+    const entry = this.chromeEntry();
+    const key = `${skin.blue}|${skin.white}`;
+    entry.flat ??= new Map();
+    let flat = entry.flat.get(key);
+    if (!flat) {
+      const [blue, white] = [rgba(skin.blue), rgba(skin.white)];
+      const at: number[] = [];
+      const colour: number[] = [];
+      entry.cells.forEach((c, i) => {
+        if (c !== 1 && c !== 2) return;
+        const [x, y] = [i % WIDTH, Math.floor(i / WIDTH)];
+        for (let dy = 0; dy < HI; dy++)
+          for (let dx = 0; dx < HI; dx++) {
+            at.push((y * HI + dy) * HI_WIDTH + x * HI + dx);
+            colour.push(c === 1 ? blue : white);
+          }
+      });
+      flat = { at: Uint32Array.from(at), colour: Uint32Array.from(colour) };
+      entry.flat.set(key, flat);
+    }
+    for (let i = 0; i < flat.at.length; i++) out[flat.at[i]] = flat.colour[i];
+    // The log's prompts, the border's caps it prints (capsInText), the frame's blue too.
+    const [p, blue] = [this.pages[0], rgba(skin.blue)];
+    for (const { cx, cy } of this.textCaps)
+      for (let y = cy * 8; y < cy * 8 + 8; y++)
+        for (let x = cx * 8; x < cx * 8 + 8; x++)
+          if (p[y * WIDTH + x] === 1)
+            for (let dy = 0; dy < HI; dy++) out.fill(blue, (y * HI + dy) * HI_WIDTH + x * HI, (y * HI + dy) * HI_WIDTH + x * HI + HI);
+  }
+
+  /** The frame's tone: the place's (chromeTone) - Remastered's copper's alone, a set's own frame being flat. */
+  private get tone(): ChromeTone | null {
+    return this.chromeTone;
   }
 
   /** A cut frame over the picture, in the place's tone. */
   private paintCopper(out: Uint32Array, entry: Framebuffer['chromeCache'][number]): void {
     const { at } = entry;
-    // In the tone the place asks for (chromeTone), its colours recoloured once and kept with the shape.
-    const key = toneKey(this.chromeTone);
+    // In the tone the place asks for (chromeTone), its colours recoloured once and kept with the shape - and within
+    // a title dialog's box, in that dialog's (chromeToned).
+    const parts = this.chromeToned;
+    const key = [toneKey(this.tone), ...parts.map((r) => `${r.at.join()}:${toneKey(r.tone)}`)].join('/');
     let colour = entry.colour;
     if (key) {
       entry.toned ??= new Map();
       colour = entry.toned.get(key) ?? colour;
       if (colour === entry.colour) {
-        colour = toned(entry.colour, this.chromeTone!);
+        colour = this.tone ? toned(entry.colour, this.tone) : entry.colour.slice();
+        if (parts.length) {
+          const tones = parts.map((r) => toned(entry.colour, r.tone));
+          for (let i = 0; i < at.length; i++) {
+            const [x, y] = [Math.floor((at[i] % HI_WIDTH) / HI), Math.floor(at[i] / HI_WIDTH / HI)];
+            for (let k = parts.length - 1; k >= 0; k--) {
+              const [x1, y1, x2, y2] = parts[k].at;
+              if (x >= x1 && x <= x2 && y >= y1 && y <= y2) {
+                colour[i] = tones[k][i];
+                break;
+              }
+            }
+          }
+        }
+        // A few kept (the title's dialogs come and go in a handful of places), not every one ever shown.
+        if (entry.toned.size >= 8) entry.toned.clear();
         entry.toned.set(key, colour);
       }
     }
@@ -2115,14 +2294,15 @@ export class Framebuffer {
   /** The prompts' arrows over the cut frame, in its tone: as the cut draws an arrow on a bar (cutCopper, capOf). */
   private drawTextCaps(out: Uint32Array): void {
     const S = 8 * HI;
-    const key = toneKey(this.chromeTone);
+    const tone = this.tone;
+    const key = toneKey(tone);
     for (const { cx, cy, side } of this.textCaps) {
       const name = `${side}|${key}`;
       let piece = this.arrows.get(name);
       if (!piece) {
         const plain = capOf(ARROW, side, ARROW_LENGTH);
         if (!plain) continue;
-        piece = key ? toned(plain, this.chromeTone!) : plain;
+        piece = key ? toned(plain, tone!) : plain;
         this.arrows.set(name, piece);
       }
       for (let y = 0; y < S; y++) out.set(piece.subarray(y * S, y * S + S), (cy * S + y) * HI_WIDTH + cx * S);
@@ -2423,6 +2603,7 @@ export class Framebuffer {
     at: Uint32Array;
     colour: Uint32Array;
     toned?: Map<string, Uint32Array>;
+    flat?: Map<string, { at: Uint32Array; colour: Uint32Array }>;
   }[] = [];
 
   /**
@@ -2431,6 +2612,11 @@ export class Framebuffer {
    * shade kept, only its colour changed.
    */
   chromeTone: ChromeTone | null = null;
+  /**
+   * A tile set's own frame (skins.ts frameFor), while the game's screen is up: flat in its two colours in either
+   * interface, the place's tone set aside. Null for the interface's own (Remastered's copper, Retro's PC EGA).
+   */
+  frameSkin: FrameSkin | null = null;
 }
 
 /** A tone for the chrome (Framebuffer.chromeTone). */
@@ -2441,6 +2627,18 @@ export interface ChromeTone {
 }
 
 const toneKey = (t: ChromeTone | null): string => (t ? `${t.hue ?? '-'}|${t.sat.toFixed(3)}|${t.value.toFixed(3)}` : '');
+
+/**
+ * The frame's colours (0xRRGGBB) in tone `t` - null, the copper as it is: its bevel's light, from the lit edge in;
+ * its shade, from the foot's edge in; the copper; the rim. For a box of the page's own to be framed as the screen
+ * frames its dialogs (nameBox.ts).
+ */
+export function chromeColours(t: ChromeTone | null): { light: number[]; shade: number[]; base: number; rim: number } {
+  const all = Uint32Array.from([...COPPER_LIGHT, ...COPPER_SHADE, COPPER, COPPER_RIM]);
+  const rgb = [...(t ? toned(all, t) : all)].map((v) => ((v & 0xff) << 16) | (v & 0xff00) | ((v >>> 16) & 0xff));
+  const n = COPPER_LIGHT.length;
+  return { light: rgb.slice(0, n), shade: rgb.slice(n, 2 * n), base: rgb[2 * n], rim: rgb[2 * n + 1] };
+}
 
 /** Colours (RGBA, little-endian) in tone `t`: each one's hue, saturation and value changed as it says. */
 function toned(colours: Uint32Array, t: ChromeTone): Uint32Array {
@@ -2659,7 +2857,7 @@ function epx(src: Uint8Array, w: number, h: number, clamp = false): Uint8Array {
 }
 
 /**
- * A set's tiles without its lettering - the Apple ][ set in the PC (1988) look, whose letters, runes and window
+ * A set's tiles without its lettering - another computer's set in the PC (1988) look, whose letters, runes and window
  * corners are the game's own: the tiles drawn by `art`, nothing else of it.
  */
 export class TilesAlone implements TileArt {

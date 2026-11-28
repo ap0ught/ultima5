@@ -11,23 +11,25 @@
  * Pure: what to write on the receiving side is worked out here, and written by whoever asked.
  */
 
+import { GAME_ID_PATTERN, storageKey } from '../brand.ts';
 import { CHARACTERS_KEY, charKey, listedIn, listText } from './characters.ts';
 import { isSteamKey } from './keyStore.ts';
-import { EARLIER, parsed, parseIndex, saveKeys, type SaveData } from './storage.ts';
+import { EARLIER, parsed, parseIndex, saveKeys } from './storage.ts';
+import { type StoredSave } from './saveCodec.ts';
 
 type Keys = Record<string, string>;
 
 /** A character played on both sides apart: their last save on the side copied from, and on the receiving side. */
 export interface Clash {
   id: string;
-  from: SaveData;
-  to: SaveData;
+  from: StoredSave;
+  to: StoredSave;
 }
 
 /** One side's own of a character: every key of theirs Steam keeps, and their saves that read, newest first. */
 interface Held {
   keys: Keys;
-  saves: { key: string; data: SaveData }[];
+  saves: { key: string; data: StoredSave }[];
 }
 
 /** What a copy does to the receiving side: the keys written, and the earlier saves it put out of the index. */
@@ -59,7 +61,7 @@ function steamOnly(side: Keys): Keys {
 function idsOn(side: Keys): string[] {
   const ids = listedIn(side[CHARACTERS_KEY] ?? null);
   for (const key of Object.keys(side)) {
-    const m = /^ultima5\.char\.([^.]+)\./.exec(key);
+    const m = new RegExp(`^${GAME_ID_PATTERN}\\.char\\.([^.]+)\\.`).exec(key);
     if (m && !ids.includes(m[1])) ids.push(m[1]);
   }
   return ids;
@@ -81,10 +83,10 @@ function held(side: Keys, id: string): Held {
  * The same save: written at the same moment, of the same game. Not the text as kept, which differs for one save kept
  * packed on one side and as plain text on the other.
  */
-const same = (a: SaveData, b: SaveData): boolean => a.written === b.written && a.save === b.save;
+const same = (a: StoredSave, b: StoredSave): boolean => a.written === b.written && a.save === b.save;
 
 /** Whether `d` is among a side's saves. */
-const among = (d: SaveData, saves: Held['saves']): boolean => saves.some((s) => same(s.data, d));
+const among = (d: StoredSave, saves: Held['saves']): boolean => saves.some((s) => same(s.data, d));
 
 /** Whether `key` is one of character `id`'s saves or their index, not their settings or anything else of theirs. */
 function isSave(id: string, key: string): boolean {
@@ -153,7 +155,8 @@ export function planCopy(from: Keys, to: Keys): CopyPlan {
   }
   const added = theirIds.filter((id) => !ourIds.includes(id));
   if (added.length > 0) writes[CHARACTERS_KEY] = listText([...ourIds, ...added]);
-  for (const [k, v] of Object.entries(source)) if (k !== CHARACTERS_KEY && !k.startsWith('ultima5.char.') && !(k in target)) writes[k] = v;
+  for (const [k, v] of Object.entries(source))
+    if (k !== CHARACTERS_KEY && !k.startsWith(storageKey('char.')) && !(k in target)) writes[k] = v;
   return { writes: changes(writes, target), removes, clashes, sides };
 }
 

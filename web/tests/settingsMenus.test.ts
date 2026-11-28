@@ -12,12 +12,13 @@ const names = (labels: string[]): string[] => labels.map((l) => l.replace(/:.*$/
  * Audio and Gameplay a list each - Settings' at the title, the Pause menu's in play - the music and sound in Audio alone.
  */
 describe('the settings, at the title and in play', () => {
-  it("show the same look in Settings, the title's with Audio and Gameplay, play's with the saved game's carrying", () => {
+  it("show the same lines in Settings, the title's with Audio, Gameplay and Appearance, play's with the saved game's carrying", () => {
     const { g } = newGame();
     const title = names(settingLines(g, true).map((l) => l.label));
     const play = names(settingLines(g, false).map((l) => l.label));
-    expect(title.filter((l) => l !== 'Audio' && l !== 'Gameplay')).toEqual(play.filter((l) => !/saved game/.test(l)));
-    expect(title.slice(-3, -1)).toEqual(['Audio', 'Gameplay']);
+    const opens = ['Audio', 'Gameplay', 'Appearance'];
+    expect(title.filter((l) => !opens.includes(l))).toEqual(play.filter((l) => !/saved game/.test(l)));
+    expect(title.slice(-4, -1)).toEqual(opens);
   });
 
   it('keep the music and sound in Audio: none of it in Settings, nor on the Pause menu, which opens Audio', async () => {
@@ -37,23 +38,26 @@ describe('the settings, at the title and in play', () => {
   });
 });
 
-/** The edition's name and version, as Settings' last line (menu.ts): grey and not to be chosen. */
-describe('the SP edition in Settings', () => {
-  it('ends with its name and the version the page gives, greyed and unselectable', () => {
+/** The edition's name and version, as Settings' last lines (menu.ts): grey and not to be chosen, each fitting the menu. */
+describe('the Enhanced Edition in Settings', () => {
+  it('ends with its name and then the version the page gives, greyed and unselectable, each within the menu', () => {
     for (const title of [true, false]) {
       const { g } = newGame();
       g.hooks.version = () => '1.1.200';
-      const last = settingLines(g, title).at(-1);
-      expect(last?.label).toBe('Ultima V SP 1.1.200');
-      expect(last?.enabled).toBe(false);
-      expect(last?.rest).not.toBe(true);
+      const [name, version] = settingLines(g, title).slice(-2);
+      expect([name?.label, version?.label]).toEqual(['Enhanced Edition', 'Version 1.1.200']);
+      for (const line of [name, version]) {
+        expect(line?.enabled).toBe(false);
+        expect(line?.rest).not.toBe(true);
+        expect(line.label.length).toBeLessThanOrEqual(21);
+      }
     }
   });
 
   it('says the name alone where the page has no version (the web)', () => {
     const { g } = newGame();
-    expect(settingLines(g).at(-1)?.label).toBe('Ultima V SP');
+    expect(settingLines(g).at(-1)?.label).toBe('Enhanced Edition');
     g.hooks.version = () => undefined;
-    expect(settingLines(g).at(-1)?.label).toBe('Ultima V SP');
+    expect(settingLines(g).at(-1)?.label).toBe('Enhanced Edition');
   });
 });

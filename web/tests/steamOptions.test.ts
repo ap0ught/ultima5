@@ -2,7 +2,9 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import brand from '../../desktop/brand.cjs';
 import {
+  cloudRuleMessage,
   readOptions,
   switchAndKeep,
   switchOption,
@@ -13,7 +15,16 @@ import {
 
 /** The Steam options kept per machine (desktop/steamOptions.cjs). */
 describe('the Steam options', () => {
-  const OFF = { playLine: false, compatTool: false, macPlay: false, cloud: {}, results: {}, lineOnAt: 0 };
+  const OFF = {
+    playLine: false,
+    compatTool: false,
+    macPlay: false,
+    macSync: true,
+    cloud: {},
+    results: {},
+    lineOnAt: 0,
+    cloudDefault: false,
+  };
   const withDir = (run: (dir: string, file: string) => void) => {
     const dir = mkdtempSync(join(tmpdir(), 'u5-options-'));
     try {
@@ -23,7 +34,10 @@ describe('the Steam options', () => {
     }
   };
 
-  it('are all off with no file', () => withDir((_dir, file) => expect(readOptions(file)).toEqual(OFF)));
+  // No file: a machine set up since Cloud saves became the default, where it comes on at an account's first Steam
+  // launch. A file from an earlier version has no cloudDefault, and keeps its Cloud saves as they were.
+  it('are all off with no file, Cloud saves to come on by default', () =>
+    withDir((_dir, file) => expect(readOptions(file)).toEqual({ ...OFF, cloudDefault: true })));
 
   it('are all off after a corrupt file, or one of the wrong shape', () =>
     withDir((_dir, file) => {
@@ -39,9 +53,11 @@ describe('the Steam options', () => {
         playLine: true,
         compatTool: false,
         macPlay: true,
-        cloud: { '12345': true },
+        macSync: false,
+        cloud: { '12345': true, '678': false },
         results: { playLine: 'on' },
         lineOnAt: 1_700_000_000_000,
+        cloudDefault: true,
       };
       writeOptions(file, o);
       expect(readOptions(file)).toEqual(o);
@@ -61,7 +77,8 @@ describe('the Steam options', () => {
           lineOnAt: 'soon',
         }),
       );
-      expect(readOptions(file)).toEqual({ ...OFF, compatTool: true, cloud: { a: true }, results: { x: 'ok' } });
+      // Cloud saves turned off is kept as false, so that it is not turned on again by default.
+      expect(readOptions(file)).toEqual({ ...OFF, compatTool: true, cloud: { a: true, c: false }, results: { x: 'ok' } });
     }));
 
   it('are not fatal to fail to write, and say whether they were written', () =>
@@ -73,7 +90,16 @@ describe('the Steam options', () => {
 
 /** An option turned on or off (desktop/steamOptions.cjs switchOption): its effect here, its result kept, and what to say. */
 describe('switching a Steam option', () => {
-  const OFF: SteamOptions = { playLine: false, compatTool: false, macPlay: false, cloud: {}, results: {}, lineOnAt: 0 };
+  const OFF: SteamOptions = {
+    playLine: false,
+    compatTool: false,
+    macPlay: false,
+    macSync: true,
+    cloud: {},
+    results: {},
+    lineOnAt: 0,
+    cloudDefault: false,
+  };
   const NOW = 1_800_000_000_000;
   /** Effects that only note what was asked, each answering as `as` says. */
   const effects = (calls: string[], as: Partial<OptionEffects> = {}): OptionEffects => ({
@@ -113,7 +139,7 @@ describe('switching a Steam option', () => {
     expect(r.on).toBe(false);
     expect(r.options.playLine).toBe(false);
     expect(r.options.results.playLine).toBe('on: no launch line');
-    expect(r.message).toContain('installed Ultima V');
+    expect(r.message).toContain(`installed ${brand.name}`);
   });
 
   it('installs and removes the compatibility tool, saying to restart Steam', async () => {
@@ -125,6 +151,63 @@ describe('switching a Steam option', () => {
     expect(off.options).toMatchObject({ compatTool: false, results: { compatTool: 'off: done' } });
     expect(off.message).toContain('Restart Steam');
     expect(calls).toEqual(['install', 'remove']);
+  });
+
+  it("gives Linux's cloud rules MacOS with the tool, the tool on whatever comes of it", async () => {
+    const said = async (cloud: Awaited<ReturnType<NonNullable<OptionEffects['linuxCloud']>>> | Error) => {
+      const calls: string[] = [];
+      const linuxCloud = async () => {
+        calls.push('linuxCloud');
+        if (cloud instanceof Error) throw cloud;
+        return cloud;
+      };
+      const r = (await turn('compatTool', true, { effects: effects(calls, { linuxCloud }) }))!;
+      expect(calls).toEqual(['install', 'linuxCloud']);
+      expect(r.options).toMatchObject({ compatTool: true, results: { compatTool: 'on: done' } });
+      ascii(r.message);
+      return r.message;
+    };
+    // Steam quit and started again: it has seen the tool already.
+    const restarted = await said('restarted');
+    expect(restarted).toContain('Steam restarted');
+    expect(restarted).not.toContain('Restart Steam');
+    expect(await said('done')).toContain('Restart Steam');
+    expect(await said(null)).toContain('Restart Steam');
+    expect(await said('steam-running')).toContain("don't reach a Mac yet");
+    expect(await said(new Error('EACCES'))).toContain('Restart Steam');
+  });
+
+  it('leaves the cloud rules alone with the tool turned on while macOS Sync is off', async () => {
+    const calls: string[] = [];
+    const linuxCloud = async () => (calls.push('linuxCloud'), 'restarted' as const);
+    const r = (await turn('compatTool', true, { options: { ...OFF, macSync: false }, effects: effects(calls, { linuxCloud }) }))!;
+    expect(calls).toEqual(['install']);
+    expect(r.options.compatTool).toBe(true);
+  });
+
+  it('switches macOS Sync on Windows and Linux, changing nothing in Steam, and not on a Mac', async () => {
+    for (const system of ['windows', 'linux']) {
+      const calls: string[] = [];
+      const off = (await turn('macSync', false, { system }, calls))!;
+      expect(off.options).toMatchObject({ macSync: false, results: { macSync: 'off: done' } });
+      expect(off.message).toContain('macOS Sync is off');
+      const on = (await turn('macSync', true, { system, options: off.options }, calls))!;
+      expect(on.options.macSync).toBe(true);
+      expect(on.message).toContain('checks that Cloud saves made here reach a Mac');
+      ascii(on.message);
+      ascii(off.message);
+      expect(calls).toEqual([]);
+    }
+    expect(await turn('macSync', false, { system: 'mac' })).toBeNull();
+  });
+
+  it('says what giving the cloud rules MacOS came to', () => {
+    for (const result of ['done', 'fixed', 'restarted', 'steam-running', 'not-owned', 'not-here', 'flatpak'])
+      ascii(cloudRuleMessage(result));
+    expect(cloudRuleMessage('fixed')).not.toContain('Nothing to do');
+    expect(cloudRuleMessage('restarted')).toContain('Steam restarted');
+    expect(cloudRuleMessage('not-here')).toContain('Desktop Mode');
+    expect(cloudRuleMessage('odd')).toBe("That didn't work: odd");
   });
 
   it('leaves the tool off where it could not be written, with the reason kept', async () => {
@@ -195,7 +278,7 @@ describe('switching a Steam option', () => {
     expect(failed.on).toBe(true);
     expect(failed.options).toMatchObject({ cloud: { '42': true }, results: { cloud: 'off: failed: ENOSPC' } });
     const off = (await turn('cloud', false, { account: '42', options: on.options }))!;
-    expect(off.options.cloud).toEqual({});
+    expect(off.options.cloud).toEqual({ '42': false });
   });
 
   it('never changes the options it was given', async () => {
@@ -221,7 +304,16 @@ describe('switching a Steam option', () => {
 
 /** An option switched and kept (desktop/steamOptions.cjs switchAndKeep), as main.cjs answers the page. */
 describe('keeping a Steam option switched', () => {
-  const OFF: SteamOptions = { playLine: false, compatTool: false, macPlay: false, cloud: {}, results: {}, lineOnAt: 0 };
+  const OFF: SteamOptions = {
+    playLine: false,
+    compatTool: false,
+    macPlay: false,
+    macSync: true,
+    cloud: {},
+    results: {},
+    lineOnAt: 0,
+    cloudDefault: false,
+  };
   const effects: OptionEffects = {
     line: () => 'x %command%',
     installTool: () => ['/s/compatibilitytools.d/ultima5_sp'],

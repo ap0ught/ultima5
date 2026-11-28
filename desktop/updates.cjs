@@ -1,17 +1,22 @@
 // Updates from the GitHub releases (main.cjs), a few seconds after the window is up, each way as this copy allows:
-//   'auto'   - Windows installed by its installer, and the AppImage: electron-updater fetches a newer release in the
-//              background (the latest*.yml the release carries) and installs it when the game quits, or at once if
-//              the player restarts into it.
-//   'notice' - macOS and the Windows portable .exe, which electron-updater cannot replace (macOS installs an update
-//              only into an app signed by an Apple developer; this one is not): the player is told a newer release
-//              is out and offered its page, to read what changed and download from. Signing the Mac app would make it
-//              'auto' (issue #1).
+//   'auto'   - Windows installed by its installer, the AppImage, and the Mac app a release build signed with the
+//              Developer ID certificate (macSigning.cjs marks it selfUpdate) run from Applications: electron-updater
+//              fetches a newer release in the background (the latest*.yml the release carries; on a Mac its .zip) and
+//              installs it when the game quits, or at once if the player restarts into it. Where it fails - a Mac
+//              refusing the new app, say - the newer release is told of instead, as 'notice' does.
+//   'notice' - the Windows portable .exe, and a Mac app electron-updater cannot replace: one signed ad hoc (a local
+//              or a fork's build; macOS installs an update only into an app signed by an Apple developer), or run
+//              from anywhere but Applications (the disk image, read-only; Downloads, where macOS runs a read-only
+//              copy of it): the player is told a newer release is out and offered its page, to read what changed and
+//              download from.
 //   'flatpak' - the Flatpak: through Flatpak's update portal (flatpakUpdates.cjs), the newer release pulled from the
 //              site's repository and deployed, a restart playing it - so a Steam Deck in Game Mode is kept up to date
 //              without Discover, which runs only in Desktop Mode. Where the portal cannot be had or the update fails,
 //              a notice instead: under Game Mode with no page offered, only the way to update - the once-only approval
 //              given in Desktop Mode where that is what failed (flatpakUpdates.cjs reason), else Discover.
 //   'none'   - the app run unpackaged (development); or --no-update-check.
+// --no-auto-update makes any copy a 'notice': a newer release is told of, as for the portable .exe, and nothing is
+// downloaded or installed - for players who would choose when to update (the Flatpak's Discover still updates it).
 // What there is is told to the page (preload.cjs u5native.updates; web/src/ui/updates.ts), which says so in the
 // game's own way - a line in the title menu, and once a version a box over the title - and asks for the restart or
 // the page from here. Under Steam's Game Mode no page is offered (a browser there leaves the game behind); a build
@@ -22,19 +27,35 @@
 const fs = require('node:fs');
 const { readFileSync, writeFileSync } = fs;
 const flatpakUpdates = require('./flatpakUpdates.cjs');
+const brand = require('./brand.cjs');
 
-const OWNER = 'synthwave-pixel';
-const REPO = 'ultima5';
+/** The repository the releases are on (brand.cjs). */
+const OWNER = brand.owner;
+const REPO = brand.repoName;
 const RELEASES = `https://github.com/${OWNER}/${REPO}/releases/latest`;
 const LATEST_API = `https://api.github.com/repos/${OWNER}/${REPO}/releases/latest`;
 
-/** How this copy is updated: 'auto', 'notice', 'flatpak' or 'none' (see above). */
-function updateKind({ packaged, platform, env, argv }) {
+/**
+ * How this copy is updated: 'auto', 'notice', 'flatpak' or 'none' (see above). `selfUpdate`: a Mac release build
+ * signed for it; `inApplications`: a Mac app run from Applications (app.isInApplicationsFolder).
+ */
+function updateKind({ packaged, platform, env, argv, selfUpdate = false, inApplications = false }) {
   if (!packaged || argv.includes('--no-update-check')) return 'none';
+  if (argv.includes('--no-auto-update')) return 'notice';
   if (env.FLATPAK_ID || env.container === 'flatpak') return 'flatpak';
   if (platform === 'win32') return env.PORTABLE_EXECUTABLE_DIR ? 'notice' : 'auto';
   if (platform === 'linux') return env.APPIMAGE ? 'auto' : 'notice';
+  if (platform === 'darwin') return selfUpdate && inApplications ? 'auto' : 'notice';
   return 'notice';
+}
+
+/** Whether this build was signed to replace itself (macSigning.cjs puts selfUpdate in the packaged package.json). */
+function signedForUpdates() {
+  try {
+    return require('./package.json').selfUpdate === true;
+  } catch {
+    return false;
+  }
 }
 
 /** A version's numbers (1.1.12, v1.1.12): major, minor, patch; a pre-release (1.1.0-dev.x) ranks below its release. */
@@ -125,15 +146,18 @@ async function latestRelease(net) {
  * Look for an update, as this copy allows (updateKind). `electron` is the main process's (app, net); `quiet` true
  * under Game Mode, where no page is offered. `file`, where the version last told of is kept (updates.json).
  * `flatpak`, the portal's (flatpakUpdates.cjs; the tests give their own). `steam` true in a Steam launch (steam.cjs
- * isSteamLaunch): no restart is offered or made.
+ * isSteamLaunch): no restart is offered or made. `selfUpdate`, whether a Mac build was signed to replace itself (the
+ * packaged package.json's, signedForUpdates; the tests give their own).
  */
-async function checkForUpdates({ electron, quiet, file, flatpak = flatpakUpdates, steam = false }) {
+async function checkForUpdates({ electron, quiet, file, flatpak = flatpakUpdates, steam = false, selfUpdate = signedForUpdates() }) {
   const { app, net } = electron;
   const kind = updateKind({
     packaged: app.isPackaged,
     platform: process.platform,
     env: process.env,
     argv: process.argv,
+    selfUpdate,
+    inApplications: process.platform === 'darwin' && Boolean(app.isInApplicationsFolder?.()),
   });
   if (kind === 'none') return;
   if (kind === 'flatpak') return flatpakUpdate({ app, net, quiet, steam, file, flatpak });
@@ -143,8 +167,19 @@ async function checkForUpdates({ electron, quiet, file, flatpak = flatpakUpdates
     autoUpdater.autoInstallOnAppQuit = true;
     // Pre-releases are for testers, who install them by hand: nothing updates to one.
     autoUpdater.allowPrerelease = false;
-    autoUpdater.on('error', (e) => console.warn('update:', e?.message ?? e));
+    // Failed - offline, or a Mac refusing the new app - the newer release told of instead, once, unless one has come
+    // down already.
+    let downloaded = false;
+    let fellBack = false;
+    const failed = (e) => {
+      console.warn('update:', e?.message ?? e);
+      if (downloaded || fellBack) return;
+      fellBack = true;
+      void tellOfRelease({ app, net, quiet, file });
+    };
+    autoUpdater.on('error', failed);
     autoUpdater.on('update-downloaded', (info) => {
+      downloaded = true;
       console.log(`update: ${info.version} downloaded, installed on quitting`);
       publish({
         kind: 'restart',
@@ -155,10 +190,14 @@ async function checkForUpdates({ electron, quiet, file, flatpak = flatpakUpdates
         told: false,
       });
     });
-    await autoUpdater.checkForUpdates().catch((e) => console.warn('update:', e?.message ?? e));
+    await autoUpdater.checkForUpdates().catch(failed);
     return;
   }
-  // A notice: the newest release, from GitHub's API.
+  await tellOfRelease({ app, net, quiet, file });
+}
+
+/** A notice: the newest release, from GitHub's API, told of where newer than this copy (none under Game Mode). */
+async function tellOfRelease({ app, net, quiet, file }) {
   if (quiet) return;
   try {
     const latest = await latestRelease(net);
@@ -266,7 +305,13 @@ function applyUpdate({ electron, steam = false }) {
         quit();
       });
     else quit();
-  } else if (offer.kind === 'restart') require('electron-updater').autoUpdater.quitAndInstall();
+  } else if (offer.kind === 'restart') {
+    // The new version starts while this copy is still quitting (the AppImage's is started before this one goes): the
+    // one-copy lock (main.cjs requestSingleInstanceLock) let go first, or the new copy is taken for a second one and
+    // quits unseen - and a copy stuck quitting would turn every launch after away the same way.
+    electron.app.releaseSingleInstanceLock?.();
+    require('electron-updater').autoUpdater.quitAndInstall();
+  }
   else return openRelease(electron, offer);
   return true;
 }

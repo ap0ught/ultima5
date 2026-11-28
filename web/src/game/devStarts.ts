@@ -7,11 +7,11 @@
  * part of play.
  */
 
-import { freeActor } from './actors.ts';
+import { actor, freeActor } from './actors.ts';
 import { arenaFight } from './combat.ts';
 import { entryRow } from './dungeon.ts';
 import type { Game } from './game.ts';
-import { PC_TILES, TILES, type Options, type PcTiles, type Tiles } from './settings.ts';
+import { looksOffered, type Options, type Tiles } from './settings.ts';
 
 /** A frigate, north: the party aboard, for the arenas fought on a ship's deck (combat.ts attackCombat). */
 const FRIGATE = 0x20;
@@ -46,8 +46,8 @@ export async function startArena(g: Game, n: number): Promise<void> {
   if (!arena) return;
   Object.assign(g.s, { mapId: 0, level: 0, x: 86, y: 110 });
   if (arena.aboard) g.s.partyTile = FRIGATE;
-  const foe = freeActor(g);
-  Object.assign(g.s.actors[foe], { tile: arena.foe, anim: arena.foe, x: 86, y: 109, z: 0, b5: 0 });
+  const foe = freeActor(g, true) || 1;
+  Object.assign(actor(g, foe), { tile: arena.foe, anim: arena.foe, x: 86, y: 109, z: 0, b5: 0 });
   await arenaFight(g, n, foe);
 }
 
@@ -111,12 +111,14 @@ export function startRoom(g: Game, dat: Uint8Array, d: number, room: number, lev
 
 /**
  * The look asked for on the address, for this page alone - not saved (the tiles page's view follows its own choice):
- * ?ux=standard or original, ?tiles= a set that UX offers. Anything else is left as the settings have it.
+ * ?ux=standard or original (the interface, Enhanced or Retro), ?tiles= a set that interface offers. Anything else is
+ * left as the settings have it - but Retro's tiles never Remastered, PC EGA in its place.
  */
 export function lookAsked(o: Options, q: URLSearchParams): void {
   const ux = q.get('ux');
   if (ux === 'standard' || ux === 'original') o.tileSet = ux;
   const tiles = q.get('tiles');
-  if (o.tileSet === 'standard' && TILES.includes(tiles as Tiles)) o.tiles = tiles as Tiles;
-  if (o.tileSet === 'original' && PC_TILES.includes(tiles as PcTiles)) o.pcTiles = tiles as PcTiles;
+  const offered = looksOffered(o.tileSet);
+  if (offered.includes(tiles as Tiles)) o.tiles = tiles as Tiles;
+  if (o.tileSet === 'original' && o.tiles === 'modern-pc') o.tiles = 'pc-ega';
 }

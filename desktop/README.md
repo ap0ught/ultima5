@@ -2,7 +2,7 @@
 
 A thin Electron shell around the built game in `../web`. See
 [Developer notes](../docs/developer-notes.md) for how it
-fits together, and [Desktop app, and the Steam Deck](../docs/install.md#desktop-app-and-the-steam-deck)
+fits together, and [The desktop app](../docs/advanced.md#the-desktop-app)
 for how to install the builds on Windows, macOS, Linux and the Steam Deck.
 
 ```sh
@@ -29,10 +29,13 @@ the same for the web game added to its address.
 The installer's Scan for game files... finds the game on the disk: `scan.cjs`
 looks beside the app, at home and where GOG and the Linux launchers install
 games (folders named like `u5`, `Ultima 5` or `Ultima V™.app`, a few levels
-down), and `preload.cjs` is the page's one bridge to it.
+down, holding `DATA.OVL`: `brand.cjs`'s pattern and marker), and reads the
+files the page names and those its pattern says (`GameSpec.extra` in
+`web/src/install/gameFiles.ts`: Ultima V's, the Upgrade's `*.XMI`);
+`preload.cjs` is the page's one bridge to it.
 
 Playing Steam's Ultima V with this engine (see
-[Steam's Ultima V](../docs/install.md#steams-ultima-v)) is a few modules:
+[Steam](../docs/steam.md)) is a few modules:
 `steam.cjs` finds Steam, the game's folder in its libraries and the
 account that launched it; `appinfo.cjs` reads and writes Steam's app cache,
 to give the game a Mac launch entry; `steamSaves.cjs` keeps a Steam
@@ -41,15 +44,49 @@ Steam up and takes that away again on each system; and `instanceMode.cjs`
 tells a second copy whether the open one is a Steam launch or not.
 
 Builds for all three platforms come from the "Desktop and Android builds"
-workflow under Actions. It runs when started by hand (Actions > Run
-workflow), with "publish" deciding between a release and artifacts. The
-version comes from `version.cjs`: the major.minor of `version` in
-`package.json` with the run number as the patch in Actions, or a
-timestamped pre-release (`1.0.0-dev.20260915.2214`) for a build made
-anywhere else; `BUILD_VERSION` overrides both. `npm run dist` passes it
-to electron-builder as metadata, so `package.json` is never edited.
-macOS builds are Apple Silicon only. A manual run with "publish" off
-keeps the builds as artifacts instead of making a release.
+workflow under Actions. It runs for a push to the `release` branch, which
+is a release, and when started by hand (Actions > Run workflow), where
+"kind" chooses: `dev-builds` (the default) keeps the builds as workflow
+artifacts to try, with the Mac app signed but not notarized;
+`prerelease` publishes a pre-release for testers; `release` publishes a
+release. A release goes to every platform in one run: the apps and the
+web game are built, then the GitHub release is published and the site
+deployed, so a failure anywhere stops it before anything is published.
+It never runs for a push to `main`, which gets only the checks
+(the "Checks" workflow: formatting, lint, tests and the web build); every
+run of the builds passes those checks first. The version comes from
+`version.cjs`: the major.minor of `version` in `package.json` with the
+run number as the patch in Actions, or a timestamped pre-release
+(`1.0.0-dev.20260915.2214`) for a build made anywhere else;
+`BUILD_VERSION` overrides both. Dev builds use up run numbers as releases
+do, so every build is numbered above the last; the builds must stay in
+this one workflow, as another would count from 1. `npm run dist` hands
+electron-builder a config of its own for the build, so `package.json` is
+never edited: its `build`, filled with the game's names and ids
+(`builderConfig.cjs`) and the version. macOS builds are Apple Silicon only.
+
+The game's names and ids are `brand.cjs`'s, in one place: its id (the
+page's storage prefix), name, full title, app id, repository, the global
+its running page sets, the Flatpak's description, its Steam app id,
+install folder and save file, and the scan's folder pattern and marker;
+and the names derived from those as this engine gives them (`Ultima V
+Enhanced Edition`, the AppImage's and the Steam saves' `ultima5-sp`, the
+tool's `ultima5_sp`, the Mac launcher's `Ultima V SP.app` and its bundle
+id, the artifacts' `Ultima-V`, the site's address). Every module reads
+them there, and `builderConfig.cjs` fills electron-builder's app id,
+product name, artifact names, `publish`, Mac usage strings, Linux menu
+entry, AppImage name and Flatpak metainfo from them. Another game on this
+engine changes `brand.cjs`'s values, and `package.json`'s `name`,
+`productName`, `description` and `repository` to match
+(`desktopBrand.test.ts` checks they do; `brandOf` refuses a value that
+would break a file it goes into), and no module here; its art is its own
+to replace (`build/icons/`, `build/steam/` and `steamArt.cjs`'s `SHIPPED`
+fingerprints of it), and the metainfo's category and content rating
+stay a role-playing game's. `desktopBrand.ultima5.test.ts` pins Ultima V's. The workflows take the
+site's path and the artifacts' names from the repository's name. The
+internal names no player sees stay whatever the game: `u5native`,
+`ULTIMA5_SMOKE`, and the `app://ultima5` host (the page's origin, which
+holds a player's storage).
 
 A release's notes are GitHub's generated ones, the compare link with
 the release before it. The release job first runs `release-notes.cjs`,
@@ -79,10 +116,10 @@ window loads it from, and quits by closing that window.
 Linux gets an AppImage and a Flatpak bundle. The AppImage is published as
 `ultima5-sp-<arch>.AppImage` (`appImage.artifactName`), with no version in
 the name: electron-updater then overwrites the file in place, so its path
-never changes and the Steam launch line and compatibility tool can point
-at it. It is the build the docs recommend for Steam on Linux and the Deck;
+never changes and the Steam compatibility tool can point at it (each start
+with the tool on points it at the AppImage started, `refreshCompatTool`). It is the build the docs recommend for Steam on Linux and the Deck;
 the permanent link is `releases/latest/download/ultima5-sp-x86_64.AppImage`.
-The window title is `Ultima V SP <version>`; the page reads the version
+The window title is `Ultima V Enhanced Edition <version>`; the page reads the version
 through `u5native.version()`. The Flatpak is built only
 where `flatpak-builder` and the Freedesktop 25.08 runtime, SDK and
 Electron base app are installed, which the Linux job does (on a Linux
@@ -95,17 +132,24 @@ Export and Import, every device, and read access to udev's device
 database, which Chromium needs before it lists a gamepad. In Desktop Mode under Wayland
 the app runs on Wayland itself; under gamescope (Steam's Game Mode)
 `main.cjs` still makes the window X11 (XWayland), and turns off GPU
-acceleration and the Chromium sandbox, which have hung other Electron
-apps there.
+acceleration, which has hung other Electron apps there. The Chromium sandbox
+can only be turned off on the command line: Chromium starts its zygote before
+`main.cjs` runs, and `--no-sandbox` appended later reached only the page
+processes, which then crashed one after another in the zygote's sandbox (a
+black window in Game Mode). The AppImage's menu entry and the Steam
+compatibility tool pass it on the command line.
 
 The site also serves the newest release as a Flatpak repository, at
-`/flatpak/` under the Pages address: the Pages workflow runs
-`flatpak-repo.sh`, which downloads the release's bundle, imports it into
-a fresh OSTree repository, signs it with the key in the `FLATPAK_GPG_KEY`
-and `FLATPAK_GPG_KEY_ID` secrets, and writes the `.flatpakrepo` and
-`.flatpakref` files beside it. The release job starts a Pages deploy
-after publishing, so the repository follows each release; a pruned
-repository holds one commit, so nothing is kept between deploys. The
+`/flatpak/` under the Pages address. The release run's site job runs
+`flatpak-repo.sh` on that run's own Flatpak build: it imports the bundle
+into a fresh OSTree repository, signs it with the key in the
+`FLATPAK_GPG_KEY` and `FLATPAK_GPG_KEY_ID` secrets, and writes the
+`.flatpakrepo` and `.flatpakref` files beside it. The site is built, the
+Flatpak repository included, before the release is published, and
+deployed after it in the same run, so the repository follows each
+release; a pruned repository holds one commit, so nothing is kept
+between deploys. "Redeploy the latest release" (`pages.yml`, by hand)
+puts the newest release back on the site, downloading its bundle. The
 service worker leaves `/flatpak/` alone (`navigateFallbackDenylist` in
 `../web/vite.config.ts`), or a browser that had played the game would be
 handed the game instead of the `.flatpakref`.
