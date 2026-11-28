@@ -14,7 +14,6 @@
  */
 
 import { K, Pad, TURN_LEFT, TURN_RIGHT } from '../game/io.ts';
-import { firstConnectedPad } from './connectedPad.ts';
 import { HOLD_FIRST_MS, INPUT_PACES, type Holds } from './holds.ts';
 import { axesOf, connectedPads, firstPad } from './pads.ts';
 const DEADZONE = 0.5;

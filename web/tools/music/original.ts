@@ -31,7 +31,7 @@ function soundBank(path: string): BasicSoundBank {
 export async function renderOriginal(seq: XmiSequence, seconds: number, rate: number, fontPath: string): Promise<Stereo> {
   const synth = new SpessaSynthProcessor(rate, { maxBufferSize: BLOCK });
   synth.soundBankManager.addSoundBank(soundBank(fontPath), 'main');
-  await synth.processorInitialized;
+  await synth.ready;
   const total = Math.ceil(seconds * rate);
   const left = new Float32Array(total);
   const right = new Float32Array(total);
