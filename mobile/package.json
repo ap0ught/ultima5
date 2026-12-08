@@ -10,7 +10,7 @@
   "dependencies": {
     "@capacitor/android": "^8",
     "@capacitor/app": "^8.1.2",
-    "@capacitor/core": "^8"
+    "@capacitor/core": "^9"
   },
   "devDependencies": {
     "@capacitor/cli": "^8"
